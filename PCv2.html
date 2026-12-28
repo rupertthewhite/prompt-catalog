@@ -144,9 +144,70 @@ function wordDiff(a, b) {
 }
 
 function newEntry(overrides = {}) {
-  return { id: uid(), title: "", prompt: "", tags: [], model: "", outputImages: [], refImages: [], imageDate: "", notes: "", pinned: false, parentId: null, deleted: false, sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now(), folder: "", highlights: [], ...overrides };
+  return { id: uid(), title: "", prompt: "", tags: [], model: "", outputImages: [], refImages: [], imageDate: "", notes: "", pinned: false, parentId: null, parentNo: null, ideaId: null, ideaTitle: null, versionNo: null, method: null, sourceImage: null, changeNote: "", deleted: false, sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now(), folder: "", highlights: [], ...overrides };
 }
 // outputImages entries: { imageId, thumb, filename }
+
+// ── Ideas and versions ──
+// Every entry is one version of an idea. Versions of an idea share ideaId, ideaTitle, pinned, folder and sortOrder.
+const METHODS = { new: "New prompt", rewrite: "Rewritten prompt", edit: "Edited image", copy: "Copy of an earlier version" };
+const STEPS = { rewrite: "Rewrite of", edit: "Edit of", copy: "Copy of" };
+
+const topVersion = (versions) => Math.max(0, ...versions.map((e) => Math.max(e.versionNo || 0, e.ideaTop || 0)));
+
+// Gives idea fields to entries that lack them (PCv1 exports, older saves) and settles duplicate numbers after an import.
+function withIdeas(list) {
+  const byId = new Map(list.map((e) => [e.id, e]));
+  const ideaOf = (entry) => {
+    const seen = new Set();
+    let cur = entry;
+    while (!cur.ideaId) {
+      if (seen.has(cur.id)) return [...seen].sort()[0];
+      seen.add(cur.id);
+      if (!cur.parentId) return cur.id;
+      if (!byId.has(cur.parentId)) return cur.parentId;
+      cur = byId.get(cur.parentId);
+    }
+    return cur.ideaId;
+  };
+  const groups = new Map();
+  // Oldest first; the saved list is newest first, so reversing settles ties.
+  [...list].reverse().forEach((e) => { const id = ideaOf(e); if (!groups.has(id)) groups.set(id, []); groups.get(id).push(e); });
+  const fixed = new Map();
+  for (const [ideaId, group] of groups) {
+    group.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    let top = topVersion(group);
+    const numbers = new Map(), used = new Set();
+    group.forEach((e) => { if (e.versionNo && !used.has(e.versionNo)) { numbers.set(e.id, e.versionNo); used.add(e.versionNo); } });
+    group.forEach((e) => { if (!numbers.has(e.id)) numbers.set(e.id, ++top); });
+    const first = group.reduce((a, b) => (numbers.get(a.id) < numbers.get(b.id) ? a : b));
+    const titled = group.filter((e) => e.ideaTitle).sort((a, b) => (b.modifiedAt || 0) - (a.modifiedAt || 0))[0];
+    const ideaTitle = titled ? titled.ideaTitle : first.title;
+    group.forEach((e) => fixed.set(e.id, {
+      ideaId, ideaTitle, versionNo: numbers.get(e.id),
+      method: e.method || (e.parentId ? "copy" : "new"),
+      parentNo: e.parentNo || numbers.get(e.parentId) || null,
+    }));
+  }
+  let changed = false;
+  const out = list.map((e) => {
+    const f = fixed.get(e.id);
+    if (Object.keys(f).every((k) => e[k] === f[k])) return e;
+    changed = true;
+    return { ...e, ...f };
+  });
+  return changed ? out : list;
+}
+
+const imageIdsOf = (entry) => [...(entry?.outputImages || []), ...(entry?.refImages || [])].map((i) => i.imageId).filter(Boolean);
+
+// Erases stored images only when no saved entry uses them, because versions can share an image.
+async function releaseImages(ids) {
+  const saved = await sGet(STORE.entries);
+  if (!Array.isArray(saved)) return;
+  const used = new Set(saved.flatMap(imageIdsOf));
+  for (const id of new Set(ids)) if (!used.has(id)) await deleteImage(id);
+}
 
 // Storage helpers
 async function sGet(key) { try { return await idbGet(key); } catch { return null; } }
@@ -242,8 +303,8 @@ function MultiImageUpload({ images, onChange, label }) {
   };
   const remove = async (idx) => {
     const img = images[idx];
-    if (img?.imageId) await deleteImage(img.imageId);
     onChange(images.filter((_, i) => i !== idx));
+    if (img?.imageId) await releaseImages([img.imageId]);
   };
   const updateFilename = (idx, fn) => onChange(images.map((img, i) => i === idx ? { ...img, filename: fn } : img));
   return (
@@ -260,6 +321,83 @@ function MultiImageUpload({ images, onChange, label }) {
       </div>
       {uploading && <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Compressing…</div>}
       <input type="file" accept="image/*" multiple ref={ref} onChange={addImage} style={{ fontSize: 12, color: "var(--muted)" }} />
+    </div>
+  );
+}
+
+function VersionStrip({ versions, selId, onPick, stepLabel }) {
+  const current = useRef(null);
+  useEffect(() => { current.current?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [selId, versions.length]);
+  return (
+    <div role="group" aria-label="Versions" style={{ display: "flex", gap: 8, overflowX: "auto", padding: "12px 24px 10px" }}>
+      {versions.map((v) => {
+        const active = v.id === selId;
+        const thumb = (v.outputImages || [])[0]?.thumb;
+        return (
+          <button key={v.id} ref={active ? current : null} aria-pressed={active} onClick={() => onPick(v.id)} title={v.changeNote || undefined} style={{ flex: "0 0 92px", width: 92, padding: 5, textAlign: "left", background: active ? "var(--input-bg)" : "transparent", border: `2px solid ${active ? "var(--accent)" : "var(--border)"}`, borderRadius: 6, cursor: "pointer", fontFamily: "inherit" }}>
+            {thumb ? <img src={thumb} alt="" style={{ display: "block", width: "100%", height: 60, objectFit: "cover", borderRadius: 3 }} /> : <div style={{ height: 60, background: "var(--border2)", borderRadius: 3, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--muted)", fontSize: 10 }}>no image</div>}
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text2)", marginTop: 4 }}>v{v.versionNo}</div>
+            <div style={{ fontSize: 10, color: "var(--muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{stepLabel(v)}</div>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function IterationForm({ draft, setDraft, parent, number, inputStyle, tagColors, onSave, onCancel }) {
+  const set = (k) => (v) => setDraft((d) => ({ ...d, [k]: v }));
+  const isEdit = draft.method === "edit";
+  const ready = !!draft.prompt.trim();
+  const label = { fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 4 };
+  const pictures = parent.outputImages || [];
+  return (
+    <div style={{ flex: 1, overflow: "auto", padding: "24px 32px" }}>
+      <div style={{ maxWidth: 700 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 20, paddingLeft: 16 }}>
+          <div>
+            <div style={{ fontSize: 17, fontWeight: 600, color: "var(--text2)" }}>{parent.ideaTitle} v{number}</div>
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>{isEdit ? "Edit of an image from" : "Rewrite of the prompt from"} v{parent.versionNo}</div>
+          </div>
+          <button onClick={onCancel} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "4px 14px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {isEdit && (
+            <div>
+              <span style={label}>{pictures.length > 1 ? "Which image did you edit?" : "Image you edited"}</span>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {pictures.map((img, i) => (
+                  <button key={i} aria-pressed={draft.sourceImage === i + 1} aria-label={`Image ${i + 1} of v${parent.versionNo}`} onClick={() => set("sourceImage")(i + 1)} style={{ padding: 3, background: "none", border: `2px solid ${draft.sourceImage === i + 1 ? "var(--accent)" : "var(--border2)"}`, borderRadius: 6, cursor: "pointer" }}>
+                    <img src={img.thumb} alt="" style={{ display: "block", width: 84, height: 84, objectFit: "cover", borderRadius: 3 }} />
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div>
+            <label htmlFor="iter-prompt" style={label}>{isEdit ? "Instruction you gave the model" : "Prompt"}</label>
+            <textarea id="iter-prompt" autoFocus value={draft.prompt} onChange={(e) => set("prompt")(e.target.value)} placeholder={isEdit ? "e.g. make the sky darker" : "Paste prompt text…"} rows={isEdit ? 4 : 10} style={{ ...inputStyle, fontFamily: "var(--mono)", fontSize: 12, resize: "vertical" }} />
+          </div>
+          <div>
+            <label htmlFor="iter-why" style={label}>What did you change, and why?</label>
+            <textarea id="iter-why" value={draft.changeNote} onChange={(e) => set("changeNote")(e.target.value)} rows={2} style={{ ...inputStyle, fontSize: 12, resize: "vertical" }} />
+          </div>
+          <div style={{ display: "flex", gap: 20, flexWrap: "wrap" }}>
+            <div style={{ flex: "1 1 220px" }}><MultiImageUpload label="New generated images" images={draft.outputImages} onChange={set("outputImages")} /></div>
+            <div style={{ flex: "1 1 220px" }}><MultiImageUpload label={isEdit ? "Other reference images (optional)" : "Reference images (optional)"} images={draft.refImages} onChange={set("refImages")} /></div>
+          </div>
+          <div style={{ display: "flex", gap: 12 }}>
+            <div style={{ flex: 1 }}><label htmlFor="iter-model" style={label}>Model</label><input id="iter-model" value={draft.model} onChange={(e) => set("model")(e.target.value)} style={inputStyle} /></div>
+            <div style={{ flex: 1 }}><label htmlFor="iter-date" style={label}>Image date</label><input id="iter-date" value={draft.imageDate} onChange={(e) => set("imageDate")(e.target.value)} placeholder="e.g. 2026-08-12" style={inputStyle} /></div>
+          </div>
+          <div>
+            <label htmlFor="iter-notes" style={label}>Notes (optional)</label>
+            <textarea id="iter-notes" value={draft.notes} onChange={(e) => set("notes")(e.target.value)} rows={2} style={{ ...inputStyle, fontSize: 12, resize: "vertical" }} />
+          </div>
+          <div><span style={label}>Tags</span><TagInput tags={draft.tags} onChange={set("tags")} tagColors={tagColors} /></div>
+          <button onClick={onSave} disabled={!ready} style={{ background: ready ? "var(--accent)" : "var(--input-bg)", color: ready ? "#fff" : "var(--dimmer)", border: "none", borderRadius: 4, padding: "10px 0", fontSize: 14, fontWeight: 500, cursor: ready ? "pointer" : "default", marginTop: 8 }}>Save v{number}</button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -460,6 +598,7 @@ function PromptCatalog() {
   const [tabMap, setTabMap] = useState({});
   const [editing, setEditing] = useState(false);
   const [editForm, setEditForm] = useState(null);
+  const [iterDraft, setIterDraft] = useState(null); // the unsaved next version, or null
   const [bulkIds, setBulkIds] = useState(new Set());
   const [bulkAction, setBulkAction] = useState(null);
   const [bulkValue, setBulkValue] = useState("");
@@ -522,6 +661,7 @@ function PromptCatalog() {
           await sSet(STORE.entries, e);
         }
       }
+      if (e) { const known = withIdeas(e); if (known !== e) { e = known; await sSet(STORE.entries, e); } }
       if (e) { setEntries(e); if (e.length) setSelId(e.find((x) => !x.deleted)?.id || null); }
       if (tc) setTagColors(tc);
       if (tp) setTemplates(tp);
@@ -553,21 +693,80 @@ function PromptCatalog() {
   }, [syncLog]);
 
   // ── Entry operations ──
+  const versionsOf = (ideaId) => entries.filter((e) => e.ideaId === ideaId);
+  const liveVersionsOf = (ideaId) => versionsOf(ideaId).filter((e) => !e.deleted).sort((a, b) => a.versionNo - b.versionNo);
+
   const addEntry = async () => {
     if (!form.prompt.trim()) return;
-    const entry = { ...form, id: uid(), title: form.title.trim() || `Entry ${entries.filter((e) => !e.deleted).length + 1}`, prompt: form.prompt.trim(), model: form.model.trim(), imageDate: (form.imageDate || "").trim(), notes: (form.notes || "").trim(), sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now() };
+    const id = uid();
+    const title = form.title.trim() || `Entry ${new Set(entries.filter((e) => !e.deleted).map((e) => e.ideaId)).size + 1}`;
+    const entry = { ...form, id, title, ideaId: id, ideaTitle: title, versionNo: 1, method: "new", prompt: form.prompt.trim(), model: form.model.trim(), imageDate: (form.imageDate || "").trim(), notes: (form.notes || "").trim(), sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now() };
     const upd = [entry, ...entries];
     setEntries(upd); setSelId(entry.id); setForm(newEntry()); setShowForm(false);
     setTabMap((m) => ({ ...m, [entry.id]: "output" }));
     await persist(upd);
   };
 
-  const delEntry = async (id, hard = false) => {
-    let upd;
-    if (hard) { upd = entries.filter((e) => e.id !== id); }
-    else { upd = entries.map((e) => e.id === id ? { ...e, deleted: true } : e); }
+  // ── Iterations ──
+  const startIteration = (method) => {
+    if (!sel || sel.deleted) return;
+    const isEdit = method === "edit";
+    const prompt = isEdit ? "" : sel.prompt;
+    setIterDraft({ method, startPrompt: prompt, prompt, parentId: sel.id, sourceImage: isEdit ? 1 : null, changeNote: "", outputImages: [], refImages: isEdit ? [] : [...(sel.refImages || [])], model: sel.model || "", imageDate: "", notes: "", tags: [...sel.tags] });
+    setEditing(false); setEditForm(null); setDiffIds(null); setShowForm(false);
+  };
+  // Returns false when the operator chooses to keep writing.
+  const leaveIteration = () => {
+    if (!iterDraft) return true;
+    const touched = iterDraft.prompt !== iterDraft.startPrompt || iterDraft.changeNote || iterDraft.notes || iterDraft.outputImages.length > 0;
+    if (touched && !confirm("Discard the version you are writing?")) return false;
+    releaseImages(imageIdsOf(iterDraft));
+    setIterDraft(null);
+    return true;
+  };
+  const saveIteration = async () => {
+    const parent = entries.find((e) => e.id === iterDraft?.parentId);
+    if (!parent || !iterDraft.prompt.trim()) return;
+    const { startPrompt, ...draft } = iterDraft;
+    const family = versionsOf(parent.ideaId);
+    const edited = draft.method === "edit" ? (parent.outputImages || [])[draft.sourceImage - 1] : null;
+    const now = Date.now();
+    const entry = newEntry({
+      ...draft, prompt: draft.prompt.trim(), changeNote: draft.changeNote.trim(), notes: draft.notes.trim(), model: draft.model.trim(), imageDate: draft.imageDate.trim(),
+      refImages: edited ? [{ ...edited }, ...draft.refImages] : draft.refImages,
+      title: parent.ideaTitle, ideaId: parent.ideaId, ideaTitle: parent.ideaTitle, versionNo: topVersion(family) + 1, parentNo: parent.versionNo,
+      folder: parent.folder || "", pinned: !!parent.pinned, sortOrder: ideaSortOrder(family), createdAt: now, modifiedAt: now,
+    });
+    const upd = [entry, ...entries];
+    setEntries(upd); setIterDraft(null); setSelId(entry.id);
+    setTabMap((m) => ({ ...m, [entry.id]: "output" }));
+    await persist(upd);
+  };
+
+  const openVersion = (id) => {
+    if (!leaveIteration()) return;
+    setSelId(id); setEditing(false); setEditForm(null); setShowForm(false); setDiffIds(null);
+  };
+
+  const delEntry = async (id) => {
+    const gone = entries.find((e) => e.id === id);
+    const upd = entries.map((e) => e.id === id ? { ...e, deleted: true } : e);
     setEntries(upd);
-    if (selId === id) setSelId(upd.find((e) => !e.deleted)?.id || null);
+    if (selId === id) {
+      const left = liveVersionsOf(gone.ideaId).filter((e) => e.id !== id);
+      const near = left.filter((e) => e.versionNo < gone.versionNo).pop() || left[0] || upd.find((e) => !e.deleted);
+      setSelId(near?.id || null);
+    }
+    setEditing(false); setEditForm(null);
+    await persist(upd);
+  };
+
+  // Remaining versions remember the highest number, so a permanently deleted number is never given out again.
+  const deleteForGood = async (ids) => {
+    const ideas = new Set(entries.filter((e) => ids.has(e.id)).map((e) => e.ideaId));
+    const upd = entries.filter((e) => !ids.has(e.id)).map((e) => ideas.has(e.ideaId) ? { ...e, ideaTop: topVersion(versionsOf(e.ideaId)) } : e);
+    setEntries(upd);
+    if (ids.has(selId)) setSelId(upd.find((e) => !e.deleted)?.id || null);
     setEditing(false); setEditForm(null);
     await persist(upd);
   };
@@ -577,27 +776,33 @@ function PromptCatalog() {
     setEntries(upd); await persist(upd);
   };
 
-  const emptyTrash = async () => {
-    const upd = entries.filter((e) => !e.deleted);
-    setEntries(upd); await persist(upd);
-  };
+  const emptyTrash = () => deleteForGood(new Set(entries.filter((e) => e.deleted).map((e) => e.id)));
 
   const duplicateEntry = async (id) => {
     const src = entries.find((e) => e.id === id);
     if (!src) return;
-    const dup = { ...src, id: uid(), title: src.title + " (copy)", parentId: src.id, createdAt: Date.now(), sortOrder: Date.now(), deleted: false };
+    const newId = uid(), title = src.ideaTitle + " (copy)", now = Date.now();
+    const dup = { ...src, id: newId, title, ideaId: newId, ideaTitle: title, versionNo: 1, ideaTop: undefined, method: "new", parentId: null, parentNo: null, sourceImage: null, changeNote: "", createdAt: now, modifiedAt: now, sortOrder: now, deleted: false };
     const upd = [dup, ...entries];
     setEntries(upd); setSelId(dup.id);
     setTabMap((m) => ({ ...m, [dup.id]: "output" }));
     await persist(upd);
   };
 
-  const startEdit = () => { if (!sel) return; setEditForm({ ...sel }); setEditing(true); };
-  const cancelEdit = () => { setEditing(false); setEditForm(null); };
+  const startEdit = () => { if (!sel || iterDraft) return; setEditForm({ ...sel, title: sel.ideaTitle }); setEditing(true); };
+  const cancelEdit = () => { const ids = imageIdsOf(editForm); setEditing(false); setEditForm(null); releaseImages(ids); };
   const saveEdit = async () => {
     if (!editForm || !editForm.prompt.trim()) return;
-    const upd = entries.map((e) => e.id === editForm.id ? { ...editForm, title: editForm.title.trim() || e.title, prompt: editForm.prompt.trim(), model: editForm.model.trim(), imageDate: (editForm.imageDate || "").trim(), notes: (editForm.notes || "").trim(), modifiedAt: Date.now() } : e);
+    const old = entries.find((e) => e.id === editForm.id);
+    const now = Date.now();
+    const title = editForm.title.trim() || old.ideaTitle, folder = editForm.folder || "";
+    const upd = entries.map((e) => {
+      if (e.id === editForm.id) return { ...editForm, title: title === old.ideaTitle ? old.title : title, ideaTitle: title, folder, prompt: editForm.prompt.trim(), changeNote: (editForm.changeNote || "").trim(), model: editForm.model.trim(), imageDate: (editForm.imageDate || "").trim(), notes: (editForm.notes || "").trim(), modifiedAt: now };
+      if (e.ideaId === old.ideaId && (title !== old.ideaTitle || folder !== (old.folder || ""))) return { ...e, title: e.title === old.ideaTitle ? title : e.title, ideaTitle: title, folder, modifiedAt: now };
+      return e;
+    });
     setEntries(upd); setEditing(false); setEditForm(null); await persist(upd);
+    await releaseImages(imageIdsOf(old));
   };
 
   // ── Bulk ──
@@ -605,17 +810,20 @@ function PromptCatalog() {
     if (bulkIds.size === 0 || !bulkAction) return;
     const v = bulkValue.trim();
     let upd = entries;
-    if (bulkAction === "addTag" && v) { const tag = v.toLowerCase(); upd = entries.map((e) => bulkIds.has(e.id) && !e.tags.includes(tag) ? { ...e, tags: [...e.tags, tag] } : e); }
-    else if (bulkAction === "removeTag" && v) { const tag = v.toLowerCase(); upd = entries.map((e) => bulkIds.has(e.id) ? { ...e, tags: e.tags.filter((t) => t !== tag) } : e); }
-    else if (bulkAction === "setModel") { upd = entries.map((e) => bulkIds.has(e.id) ? { ...e, model: v } : e); }
-    else if (bulkAction === "setDate") { upd = entries.map((e) => bulkIds.has(e.id) ? { ...e, imageDate: v } : e); }
-    else if (bulkAction === "moveFolder") { upd = entries.map((e) => bulkIds.has(e.id) ? { ...e, folder: v } : e); }
+    const picked = (e) => bulkIds.has(e.ideaId) && !e.deleted;
+    // Model and image date can differ between versions, so only the latest one changes.
+    const latest = new Set([...bulkIds].map((id) => liveVersionsOf(id).pop()?.id));
+    if (bulkAction === "addTag" && v) { const tag = v.toLowerCase(); upd = entries.map((e) => picked(e) && !e.tags.includes(tag) ? { ...e, tags: [...e.tags, tag] } : e); }
+    else if (bulkAction === "removeTag" && v) { const tag = v.toLowerCase(); upd = entries.map((e) => picked(e) ? { ...e, tags: e.tags.filter((t) => t !== tag) } : e); }
+    else if (bulkAction === "setModel") { upd = entries.map((e) => latest.has(e.id) ? { ...e, model: v } : e); }
+    else if (bulkAction === "setDate") { upd = entries.map((e) => latest.has(e.id) ? { ...e, imageDate: v } : e); }
+    else if (bulkAction === "moveFolder") { upd = entries.map((e) => bulkIds.has(e.ideaId) ? { ...e, folder: v } : e); }
     setEntries(upd); setBulkAction(null); setBulkValue(""); await persist(upd);
   };
   const bulkDelete = async () => {
     if (bulkIds.size === 0) return;
-    const upd = entries.map((e) => bulkIds.has(e.id) ? { ...e, deleted: true } : e);
-    setEntries(upd); if (bulkIds.has(selId)) setSelId(upd.find((e) => !e.deleted)?.id || null);
+    const upd = entries.map((e) => bulkIds.has(e.ideaId) ? { ...e, deleted: true } : e);
+    setEntries(upd); if (sel && bulkIds.has(sel.ideaId)) setSelId(upd.find((e) => !e.deleted)?.id || null);
     setBulkIds(new Set()); setBulkAction(null); setBulkValue(""); await persist(upd);
   };
   const toggleBulk = (id) => { setBulkIds((prev) => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; }); };
@@ -661,14 +869,14 @@ function PromptCatalog() {
   };
   const exportMD = () => {
     const live = entries.filter((e) => !e.deleted);
-    const md = live.map((e) => `## ${e.title}\n\n**Model:** ${e.model || "—"} | **Date:** ${fmtDate(e.createdAt)}${e.imageDate ? ` | **Image date:** ${e.imageDate}` : ""}\n**Tags:** ${e.tags.join(", ") || "—"}\n\n### Prompt\n\n${e.prompt}\n${e.notes ? `\n### Notes\n\n${e.notes}\n` : ""}\n---\n`).join("\n");
+    const md = live.map((e) => `## ${e.ideaTitle} v${e.versionNo}\n\n**Version:** ${stepLabel(e)}${e.changeNote ? ` | **Change:** ${e.changeNote}` : ""}\n**Model:** ${e.model || "—"} | **Date:** ${fmtDate(e.createdAt)}${e.imageDate ? ` | **Image date:** ${e.imageDate}` : ""}\n**Tags:** ${e.tags.join(", ") || "—"}\n\n### Prompt\n\n${e.prompt}\n${e.notes ? `\n### Notes\n\n${e.notes}\n` : ""}\n---\n`).join("\n");
     const blob = new Blob([md], { type: "text/markdown" }); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.md`; document.body.appendChild(a); a.click(); document.body.removeChild(a);
   };
   const exportCSV = () => {
     const live = entries.filter((e) => !e.deleted);
     const esc = (s) => `"${(s || "").replace(/"/g, '""')}"`;
-    const rows = [["title","model","imageDate","createdAt","tags","prompt","notes","outputFilenames","refFilenames"].join(",")];
-    live.forEach((e) => rows.push([esc(e.title), esc(e.model), esc(e.imageDate), esc(fmtDate(e.createdAt)), esc(e.tags.join(";")), esc(e.prompt), esc(e.notes), esc((e.outputImages || []).map((i) => i.filename).join(";")), esc((e.refImages || []).map((i) => i.filename).join(";"))].join(",")));
+    const rows = [["title","model","imageDate","createdAt","tags","prompt","notes","outputFilenames","refFilenames","version","madeBy","startedFrom","change"].join(",")];
+    live.forEach((e) => rows.push([esc(e.ideaTitle), esc(e.model), esc(e.imageDate), esc(fmtDate(e.createdAt)), esc(e.tags.join(";")), esc(e.prompt), esc(e.notes), esc((e.outputImages || []).map((i) => i.filename).join(";")), esc((e.refImages || []).map((i) => i.filename).join(";")), esc(`v${e.versionNo}`), esc(METHODS[e.method]), esc(startLabel(e)), esc(e.changeNote)].join(",")));
     const blob = new Blob([rows.join("\n")], { type: "text/csv" }); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.csv`; document.body.appendChild(a); a.click(); document.body.removeChild(a);
   };
   const [importStatus, setImportStatus] = useState(null);
@@ -757,6 +965,7 @@ function PromptCatalog() {
             const rep = migratedUpdated.find((u) => u.id === e.id);
             return {
               ...rep,
+              ideaId: rep.ideaId || e.ideaId, ideaTitle: rep.ideaTitle || e.ideaTitle, versionNo: rep.versionNo || e.versionNo, method: rep.method || e.method,
               outputImages: (rep.outputImages || []).map((rImg, i) => {
                 const lImg = (e.outputImages || [])[i];
                 return { ...rImg, imageId: rImg.imageId || lImg?.imageId, thumb: rImg.thumb || lImg?.thumb };
@@ -769,7 +978,7 @@ function PromptCatalog() {
           }
           return e;
         });
-        upd = [...migratedNew, ...upd];
+        upd = withIdeas([...migratedNew, ...upd]);
         
         setEntries(upd); setSelId(upd.find((x) => !x.deleted)?.id || null); await persist(upd);
         await logSync("lastImport");
@@ -836,13 +1045,9 @@ function PromptCatalog() {
   const onDrop = async (e, targetId) => {
     e.currentTarget.style.borderTop = "";
     if (!dragId || dragId === targetId) return;
-    const dragEntry = entries.find((x) => x.id === dragId);
-    const targetEntry = entries.find((x) => x.id === targetId);
-    if (!dragEntry || !targetEntry) return;
-    const upd = entries.map((x) => {
-      if (x.id === dragId) return { ...x, sortOrder: targetEntry.sortOrder - 1 };
-      return x;
-    });
+    const target = rows.find((x) => x.id === targetId);
+    if (!target) return;
+    const upd = entries.map((x) => x.ideaId === dragId ? { ...x, sortOrder: target.sortOrder - 1 } : x);
     setEntries(upd); setDragId(null); await persist(upd);
   };
 
@@ -852,7 +1057,7 @@ function PromptCatalog() {
     const tagStr = (entry.tags || []).join(" ");
     const outNames = (entry.outputImages || []).map((i) => i.filename || "").join(" ");
     const fields = {
-      all: [entry.prompt, outNames, (entry.refImages || []).map((i) => i.filename || "").join(" "), entry.title, entry.model, tagStr, entry.notes || ""],
+      all: [entry.prompt, outNames, (entry.refImages || []).map((i) => i.filename || "").join(" "), entry.title, entry.ideaTitle, entry.changeNote || "", entry.model, tagStr, entry.notes || ""],
       prompt: [entry.prompt],
       filenames: [outNames, (entry.refImages || []).map((i) => i.filename || "").join(" ")],
     }[searchScope];
@@ -864,16 +1069,31 @@ function PromptCatalog() {
   // ── Derived ──
   const liveEntries = useMemo(() => entries.filter((e) => showTrash ? e.deleted : !e.deleted), [entries, showTrash]);
   const allTags = useMemo(() => [...new Set(entries.filter((e) => !e.deleted).flatMap((e) => e.tags))].sort(), [entries]);
-  const tagCounts = useMemo(() => { const c = {}; entries.filter((e) => !e.deleted).forEach((e) => e.tags.forEach((t) => { c[t] = (c[t] || 0) + 1; })); return c; }, [entries]);
+  const tagCounts = useMemo(() => { const ideas = {}; entries.filter((e) => !e.deleted).forEach((e) => e.tags.forEach((t) => { (ideas[t] = ideas[t] || new Set()).add(e.ideaId); })); return Object.fromEntries(Object.entries(ideas).map(([t, s]) => [t, s.size])); }, [entries]);
 
-  const filtered = useMemo(() => {
-    let list = liveEntries.filter((e) => {
+  const ideaSortOrder = (versions) => versions.reduce((a, b) => (a.versionNo < b.versionNo ? a : b)).sortOrder;
+
+  // One row per idea; the trash lists single versions, because they are restored one by one.
+  const rows = useMemo(() => {
+    const matches = liveEntries.filter((e) => {
       if (filter && !e.tags.includes(filter)) return false;
       if (!showTrash && activeFolder !== null) {
         if (activeFolder === "") { if (e.folder) return false; }
         else { const fld = folders.find((f) => f.id === activeFolder); if (fld && e.folder !== fld.name) return false; }
       }
       return searchMatch(e);
+    });
+    const keyOf = (e) => showTrash ? e.id : e.ideaId;
+    const group = (items) => { const m = new Map(); items.forEach((e) => { const k = keyOf(e); if (!m.has(k)) m.set(k, []); m.get(k).push(e); }); m.forEach((v) => v.sort((a, b) => a.versionNo - b.versionNo)); return m; };
+    const all = group(liveEntries);
+    const list = [...group(matches)].map(([id, hits]) => {
+      const versions = all.get(id), latest = versions[versions.length - 1];
+      return {
+        id, hits, versions, latest, open: hits[hits.length - 1].id,
+        title: showTrash ? `${latest.ideaTitle} v${latest.versionNo}` : latest.ideaTitle,
+        thumb: [...versions].reverse().find((e) => (e.outputImages || [])[0]?.thumb)?.outputImages[0].thumb,
+        pinned: versions.some((e) => e.pinned), sortOrder: ideaSortOrder(versions), createdAt: latest.createdAt, imageDate: latest.imageDate, model: latest.model,
+      };
     });
     // Pin sort
     list.sort((a, b) => {
@@ -886,17 +1106,14 @@ function PromptCatalog() {
   }, [liveEntries, filter, searchMatch, sortField, sortDir, activeFolder, folders, showTrash]);
 
   const sel = entries.find((e) => e.id === selId);
+  const selRowId = sel && (showTrash ? sel.id : sel.ideaId);
+  const ideaCount = new Set(entries.filter((e) => !e.deleted).map((e) => e.ideaId)).size;
   const trashCount = entries.filter((e) => e.deleted).length;
 
-  // ── Lineage ──
-  const getLineage = (entry) => {
-    const chain = [];
-    let cur = entry;
-    while (cur?.parentId) { const parent = entries.find((e) => e.id === cur.parentId); if (!parent || chain.includes(parent)) break; chain.unshift(parent); cur = parent; }
-    chain.push(entry);
-    const children = entries.filter((e) => e.parentId === entry.id && !e.deleted);
-    return { ancestors: chain.slice(0, -1), children };
-  };
+  // ── Version labels ──
+  const parentNoOf = (e) => entries.find((x) => x.id === e.parentId)?.versionNo || e.parentNo;
+  const stepLabel = (e) => STEPS[e.method] ? `${STEPS[e.method]} ${parentNoOf(e) ? `v${parentNoOf(e)}` : "a deleted version"}` : "First version";
+  const startLabel = (e) => STEPS[e.method] ? `${parentNoOf(e) ? `v${parentNoOf(e)}` : "A deleted version"}${e.sourceImage ? `, image ${e.sourceImage}` : ""}` : "";
 
   // ── Stats ──
   const stats = useMemo(() => {
@@ -910,11 +1127,12 @@ function PromptCatalog() {
   useEffect(() => {
     const handler = (e) => {
       if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+      if (iterDraft) { if (e.key === "Escape") leaveIteration(); return; }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        const idx = filtered.findIndex((x) => x.id === selId);
-        const next = e.key === "ArrowDown" ? Math.min(idx + 1, filtered.length - 1) : Math.max(idx - 1, 0);
-        if (filtered[next]) { setSelId(filtered[next].id); setEditing(false); setEditForm(null); }
+        const idx = rows.findIndex((x) => x.id === selRowId);
+        const next = e.key === "ArrowDown" ? Math.min(idx + 1, rows.length - 1) : Math.max(idx - 1, 0);
+        if (rows[next]) openVersion(rows[next].open);
       }
       if (e.key === "e" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (sel && !editing) startEdit(); }
       if (e.key === "Escape" && editing) cancelEdit();
@@ -924,13 +1142,14 @@ function PromptCatalog() {
   });
 
   const selectAllFiltered = () => {
-    if (filtered.every((e) => bulkIds.has(e.id))) { setBulkIds((p) => { const n = new Set(p); filtered.forEach((e) => n.delete(e.id)); return n; }); }
-    else { setBulkIds((p) => { const n = new Set(p); filtered.forEach((e) => n.add(e.id)); return n; }); }
+    if (rows.every((e) => bulkIds.has(e.id))) { setBulkIds((p) => { const n = new Set(p); rows.forEach((e) => n.delete(e.id)); return n; }); }
+    else { setBulkIds((p) => { const n = new Set(p); rows.forEach((e) => n.add(e.id)); return n; }); }
   };
 
   // ── Toggle pin ──
   const togglePin = async (id) => {
-    const upd = entries.map((e) => e.id === id ? { ...e, pinned: !e.pinned } : e);
+    const { ideaId, pinned } = entries.find((e) => e.id === id);
+    const upd = entries.map((e) => e.ideaId === ideaId ? { ...e, pinned: !pinned } : e);
     setEntries(upd); await persist(upd);
   };
 
@@ -1001,7 +1220,7 @@ function PromptCatalog() {
               <button onClick={() => persistTheme(theme === "dark" ? "light" : "dark")} title="Toggle theme" style={{ background: "none", border: "1px solid var(--border)", borderRadius: 3, color: "var(--dim)", padding: "3px 6px", fontSize: 12, cursor: "pointer" }}>{theme === "dark" ? "☀" : "☾"}</button>
               <button onClick={() => setShowStats(!showStats)} title="Stats" style={{ background: showStats ? "var(--input-bg)" : "none", border: "1px solid var(--border)", borderRadius: 3, color: "var(--dim)", padding: "3px 6px", fontSize: 11, cursor: "pointer" }}>Stats</button>
               <button onClick={() => setShowFolderMgmt(!showFolderMgmt)} title="Manage folders" style={{ background: showFolderMgmt ? "var(--input-bg)" : "none", border: "1px solid var(--border)", borderRadius: 3, color: "var(--dim)", padding: "3px 6px", fontSize: 11, cursor: "pointer" }}>📁</button>
-              <button onClick={() => { if (!showForm) { setSelId(null); setShowForm(true); setEditing(false); setEditForm(null); } else { setShowForm(false); } }} style={{ background: showForm ? "var(--border2)" : "var(--accent)", color: "#fff", border: "none", borderRadius: 4, padding: "3px 10px", fontSize: 13, cursor: "pointer", fontWeight: 500 }}>{showForm ? "Cancel" : "+ New"}</button>
+              <button onClick={() => { if (!leaveIteration()) return; if (!showForm) { setDiffIds(null); setSelId(null); setShowForm(true); setEditing(false); setEditForm(null); } else { setShowForm(false); } }} style={{ background: showForm ? "var(--border2)" : "var(--accent)", color: "#fff", border: "none", borderRadius: 4, padding: "3px 10px", fontSize: 13, cursor: "pointer", fontWeight: 500 }}>{showForm ? "Cancel" : "+ New"}</button>
             </div>
           </div>
 
@@ -1079,7 +1298,7 @@ function PromptCatalog() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
               <span style={{ fontSize: 12, color: "var(--text)", fontWeight: 500 }}>{bulkIds.size} selected</span>
               <div style={{ display: "flex", gap: 6 }}>
-                <button onClick={() => setDiffIds(bulkIds.size === 2 ? [...bulkIds] : null)} disabled={bulkIds.size !== 2} style={{ background: "none", border: "none", color: bulkIds.size === 2 ? "var(--accent)" : "var(--dimmer)", fontSize: 11, cursor: bulkIds.size === 2 ? "pointer" : "default", padding: 0 }}>Diff</button>
+                <button onClick={() => { if (bulkIds.size === 2 && leaveIteration()) setDiffIds([...bulkIds].map((id) => liveVersionsOf(id).pop()?.id)); }} disabled={bulkIds.size !== 2} style={{ background: "none", border: "none", color: bulkIds.size === 2 ? "var(--accent)" : "var(--dimmer)", fontSize: 11, cursor: bulkIds.size === 2 ? "pointer" : "default", padding: 0 }}>Diff</button>
                 <button onClick={() => { setBulkIds(new Set()); setBulkAction(null); setBulkValue(""); }} style={{ background: "none", border: "none", color: "var(--dim)", cursor: "pointer", fontSize: 12, padding: 0 }}>Clear</button>
               </div>
             </div>
@@ -1087,11 +1306,11 @@ function PromptCatalog() {
               {[{ key: "addTag", label: "+ Tag" }, { key: "removeTag", label: "− Tag" }, { key: "setModel", label: "Model" }, { key: "setDate", label: "Date" }, { key: "moveFolder", label: "Folder" }].map((a) => (
                 <button key={a.key} onClick={() => { setBulkAction(bulkAction === a.key ? null : a.key); setBulkValue(""); }} style={{ background: bulkAction === a.key ? "var(--border2)" : "transparent", color: bulkAction === a.key ? "var(--text)" : "var(--muted)", border: "1px solid var(--border2)", borderRadius: 3, padding: "2px 7px", fontSize: 11, cursor: "pointer" }}>{a.label}</button>
               ))}
-              <button onClick={() => { if (confirm(`Delete ${bulkIds.size} entries?`)) bulkDelete(); }} style={{ background: "transparent", border: "1px solid var(--border2)", borderRadius: 3, padding: "2px 7px", fontSize: 11, cursor: "pointer", color: "var(--danger)", marginLeft: "auto" }}>Delete</button>
+              <button onClick={() => { const n = [...bulkIds].reduce((s, id) => s + liveVersionsOf(id).length, 0); if (confirm(`Move ${bulkIds.size} idea${bulkIds.size === 1 ? "" : "s"} (${n} version${n === 1 ? "" : "s"}) to the trash?`)) bulkDelete(); }} style={{ background: "transparent", border: "1px solid var(--border2)", borderRadius: 3, padding: "2px 7px", fontSize: 11, cursor: "pointer", color: "var(--danger)", marginLeft: "auto" }}>Delete</button>
             </div>
             {bulkAction && (
               <div style={{ display: "flex", gap: 4 }}>
-                <input value={bulkValue} onChange={(e) => setBulkValue(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") bulkApply(); }} placeholder={bulkAction === "addTag" ? "tag" : bulkAction === "removeTag" ? "tag" : bulkAction === "setModel" ? "model" : bulkAction === "moveFolder" ? "folder name" : "date"} style={{ flex: 1, background: "var(--bg)", border: "1px solid var(--border2)", borderRadius: 3, padding: "3px 8px", color: "var(--text)", fontSize: 11, outline: "none" }} />
+                <input value={bulkValue} onChange={(e) => setBulkValue(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") bulkApply(); }} placeholder={bulkAction === "addTag" ? "tag" : bulkAction === "removeTag" ? "tag" : bulkAction === "setModel" ? "model, latest version only" : bulkAction === "moveFolder" ? "folder name" : "date, latest version only"} style={{ flex: 1, background: "var(--bg)", border: "1px solid var(--border2)", borderRadius: 3, padding: "3px 8px", color: "var(--text)", fontSize: 11, outline: "none" }} />
                 <button onClick={bulkApply} style={{ background: "var(--accent)", border: "none", borderRadius: 3, color: "#fff", padding: "3px 10px", fontSize: 11, cursor: "pointer" }}>Apply</button>
               </div>
             )}
@@ -1102,7 +1321,7 @@ function PromptCatalog() {
         {showStats && (
           <div style={{ padding: 14, borderBottom: "1px solid var(--border)", background: "var(--input-bg)", overflowY: "auto", maxHeight: "30vh" }}>
             <div style={{ fontSize: 12, color: "var(--text)", fontWeight: 600, marginBottom: 6 }}>Statistics</div>
-            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>Total entries: {stats.total}</div>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4 }}>{ideaCount} ideas, {stats.total} versions</div>
             <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 2, fontWeight: 500 }}>By model:</div>
             {Object.entries(stats.byModel).sort((a, b) => b[1] - a[1]).map(([m, c]) => (
               <div key={m} style={{ fontSize: 11, color: "var(--dim)", paddingLeft: 8 }}>{m}: {c}</div>
@@ -1122,44 +1341,47 @@ function PromptCatalog() {
 
         {/* Entry list */}
         <div ref={listRef} style={{ flex: 1, overflowY: "auto" }}>
-          {filtered.length === 0 ? (
+          {rows.length === 0 ? (
             <div style={{ padding: 24, textAlign: "center", color: "var(--dimmer)", fontSize: 13 }}>{entries.filter((e) => !e.deleted).length === 0 ? "No entries yet." : showTrash ? "Trash is empty." : "No matches."}</div>
           ) : viewMode === "grid" ? (
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(100px, 1fr))", gap: 4, padding: 8 }}>
-              {filtered.map((entry) => (
-                <div key={entry.id} onClick={() => { setSelId(entry.id); setEditing(false); setEditForm(null); setShowForm(false); }} style={{ cursor: "pointer", borderRadius: 4, border: selId === entry.id ? "2px solid var(--accent)" : "2px solid transparent", overflow: "hidden", position: "relative" }}>
-                  {entry.pinned && <span style={{ position: "absolute", top: 2, left: 2, fontSize: 10 }}>📌</span>}
-                  {(entry.outputImages || [])[0]?.thumb ? (
-                    <img src={entry.outputImages[0].thumb} alt="" style={{ width: "100%", aspectRatio: "1", objectFit: "cover" }} />
+              {rows.map((row) => (
+                <div key={row.id} onClick={() => openVersion(row.open)} style={{ cursor: "pointer", borderRadius: 4, border: selRowId === row.id ? "2px solid var(--accent)" : "2px solid transparent", overflow: "hidden", position: "relative" }}>
+                  {row.pinned && <span style={{ position: "absolute", top: 2, left: 2, fontSize: 10 }}>📌</span>}
+                  {row.versions.length > 1 && <span style={{ position: "absolute", top: 4, right: 4, fontSize: 10, background: "rgba(0,0,0,0.7)", color: "#fff", borderRadius: 3, padding: "1px 5px" }}>v{row.latest.versionNo}</span>}
+                  {row.thumb ? (
+                    <img src={row.thumb} alt="" style={{ width: "100%", aspectRatio: "1", objectFit: "cover" }} />
                   ) : (
                     <div style={{ width: "100%", aspectRatio: "1", background: "var(--input-bg)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--dimmer)", fontSize: 10 }}>—</div>
                   )}
-                  <div style={{ padding: "3px 4px", fontSize: 9, color: "var(--dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{entry.title}</div>
+                  <div style={{ padding: "3px 4px", fontSize: 9, color: "var(--dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{row.title}</div>
                 </div>
               ))}
             </div>
           ) : (
             <>
-              {filtered.length > 1 && !showTrash && (
+              {rows.length > 1 && !showTrash && (
                 <div style={{ padding: "4px 14px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 6 }}>
-                  <input type="checkbox" checked={filtered.every((e) => bulkIds.has(e.id))} onChange={selectAllFiltered} style={{ accentColor: "var(--accent)", cursor: "pointer" }} />
-                  <span style={{ fontSize: 11, color: "var(--dim)" }}>Select all ({filtered.length})</span>
+                  <input type="checkbox" checked={rows.every((e) => bulkIds.has(e.id))} onChange={selectAllFiltered} style={{ accentColor: "var(--accent)", cursor: "pointer" }} />
+                  <span style={{ fontSize: 11, color: "var(--dim)" }}>Select all ({rows.length})</span>
                 </div>
               )}
-              {filtered.map((entry) => (
-                <div key={entry.id} draggable={sortField === "sortOrder" && !showTrash} onDragStart={() => setDragId(entry.id)} onDragOver={(e) => onDragOver(e, entry.id)} onDragLeave={onDragLeave} onDrop={(e) => onDrop(e, entry.id)} style={{ display: "flex", gap: 8, padding: "8px 14px", cursor: "pointer", background: selId === entry.id ? "var(--input-bg)" : "transparent", borderBottom: "1px solid var(--border)", alignItems: "center" }}>
-                  {!showTrash && <input type="checkbox" checked={bulkIds.has(entry.id)} onChange={() => toggleBulk(entry.id)} onClick={(e) => e.stopPropagation()} style={{ accentColor: "var(--accent)", cursor: "pointer", flexShrink: 0 }} />}
-                  <div onClick={() => { setSelId(entry.id); setEditing(false); setEditForm(null); setShowForm(false); }} style={{ display: "flex", gap: 8, flex: 1, alignItems: "center", minWidth: 0 }}>
-                    {(entry.outputImages || [])[0]?.thumb ? (
-                      <img src={entry.outputImages[0].thumb} alt="" style={{ width: 40, height: 40, objectFit: "cover", borderRadius: 4, flexShrink: 0 }} />
+              {rows.map((row) => { const entry = row.latest; return (
+                <div key={row.id} draggable={sortField === "sortOrder" && !showTrash} onDragStart={() => setDragId(row.id)} onDragOver={(e) => onDragOver(e, row.id)} onDragLeave={onDragLeave} onDrop={(e) => onDrop(e, row.id)} style={{ display: "flex", gap: 8, padding: "8px 14px", cursor: "pointer", background: selRowId === row.id ? "var(--input-bg)" : "transparent", borderBottom: "1px solid var(--border)", alignItems: "center" }}>
+                  {!showTrash && <input type="checkbox" checked={bulkIds.has(row.id)} onChange={() => toggleBulk(row.id)} onClick={(e) => e.stopPropagation()} style={{ accentColor: "var(--accent)", cursor: "pointer", flexShrink: 0 }} />}
+                  <div onClick={() => openVersion(row.open)} style={{ display: "flex", gap: 8, flex: 1, alignItems: "center", minWidth: 0 }}>
+                    {row.thumb ? (
+                      <img src={row.thumb} alt="" style={{ width: 40, height: 40, objectFit: "cover", borderRadius: 4, flexShrink: 0 }} />
                     ) : (
                       <div style={{ width: 40, height: 40, background: "var(--border2)", borderRadius: 4, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--dimmer)", fontSize: 10 }}>—</div>
                     )}
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{entry.pinned ? "📌 " : ""}{entry.title}</div>
+                      <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{row.pinned ? "📌 " : ""}{row.title}</div>
                       <div style={{ fontSize: 10, color: "var(--dim)", marginTop: 1 }}>
                         {entry.model && <span style={{ color: "var(--muted)" }}>{entry.model}</span>}
                         {entry.model && " · "}{fmtDate(entry.createdAt)}
+                        {row.versions.length > 1 && ` · ${row.versions.length} versions`}
+                        {row.hits.length < row.versions.length && ` · found in ${row.hits.map((h) => `v${h.versionNo}`).join(", ")}`}
                         {(entry.refImages || []).length > 0 && " · ref"}
                         {(entry.outputImages || []).length > 1 && ` · ${entry.outputImages.length} imgs`}
                       </div>
@@ -1169,11 +1391,11 @@ function PromptCatalog() {
                   {showTrash && (
                     <div style={{ display: "flex", gap: 4 }}>
                       <button onClick={(e) => { e.stopPropagation(); restoreEntry(entry.id); }} style={{ background: "none", border: "1px solid var(--border)", borderRadius: 3, color: "var(--accent)", padding: "2px 6px", fontSize: 10, cursor: "pointer" }}>Restore</button>
-                      <button onClick={(e) => { e.stopPropagation(); if (confirm("Permanently delete?")) delEntry(entry.id, true); }} style={{ background: "none", border: "1px solid var(--border)", borderRadius: 3, color: "var(--danger)", padding: "2px 6px", fontSize: 10, cursor: "pointer" }}>Perm</button>
+                      <button onClick={(e) => { e.stopPropagation(); if (confirm("Permanently delete?")) deleteForGood(new Set([entry.id])); }} style={{ background: "none", border: "1px solid var(--border)", borderRadius: 3, color: "var(--danger)", padding: "2px 6px", fontSize: 10, cursor: "pointer" }}>Perm</button>
                     </div>
                   )}
                 </div>
-              ))}
+              ); })}
             </>
           )}
         </div>
@@ -1188,7 +1410,7 @@ function PromptCatalog() {
         {/* Footer */}
         <div style={{ padding: "6px 14px", borderTop: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-            <span style={{ fontSize: 10, color: "var(--dimmer)" }}>{filtered.length} shown · {entries.filter((e) => !e.deleted).length} total{storageInfo ? ` · ${storageInfo.images} imgs` : ""}</span>
+            <span style={{ fontSize: 10, color: "var(--dimmer)" }}>{rows.length} shown · {ideaCount} ideas · {stats.total} versions{storageInfo ? ` · ${storageInfo.images} imgs` : ""}</span>
             {syncLog && (syncLog.lastExport || syncLog.lastImport) && (
               <span style={{ fontSize: 9, color: "var(--dimmer)" }}>
                 {syncLog.lastExport && `↑ ${syncLog.lastExport.device} ${fmtDate(syncLog.lastExport.time)}`}
@@ -1227,8 +1449,8 @@ function PromptCatalog() {
           const diff = wordDiff(a.prompt, b.prompt);
           return (
             <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-              <div style={{ padding: "10px 24px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text2)" }}>Diff: {a.title} ↔ {b.title}</span>
+              <div style={{ padding: "10px 24px 10px 52px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text2)" }}>Prompt changes: {a.ideaTitle} v{a.versionNo} → {b.ideaTitle} v{b.versionNo}</span>
                 <button onClick={() => setDiffIds(null)} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Close</button>
               </div>
               <div style={{ flex: 1, overflow: "auto", padding: 24 }}>
@@ -1240,15 +1462,18 @@ function PromptCatalog() {
               </div>
             </div>
           );
+        })() : iterDraft ? (() => {
+          const parent = entries.find((e) => e.id === iterDraft.parentId);
+          return parent && <IterationForm draft={iterDraft} setDraft={setIterDraft} parent={parent} number={topVersion(versionsOf(parent.ideaId)) + 1} inputStyle={inputStyle} tagColors={tagColors} onSave={saveIteration} onCancel={leaveIteration} />;
         })() : sel ? (
           <>
             {/* Header */}
-            <div style={{ padding: "10px 24px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 8, flex: 1, minWidth: 0 }}>
+            <div style={{ padding: "10px 24px 10px 52px", borderBottom: "1px solid var(--border)", display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", gap: 8, flex: "1 1 200px", minWidth: 0 }}>
                 {editing ? (
-                  <input value={editForm.title} onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "4px 8px", color: "var(--text2)", fontSize: 15, fontWeight: 600, outline: "none", width: 200 }} />
+                  <input value={editForm.title} title="Title of the idea, shared by all its versions" onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "4px 8px", color: "var(--text2)", fontSize: 15, fontWeight: 600, outline: "none", width: 200 }} />
                 ) : (
-                  <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text2)" }}>{sel.pinned ? "📌 " : ""}{sel.title}</span>
+                  <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text2)" }}>{sel.pinned ? "📌 " : ""}{sel.ideaTitle} <span style={{ color: "var(--muted)", fontWeight: 400 }}>v{sel.versionNo}</span></span>
                 )}
                 {editing ? (
                   <input value={editForm.model} onChange={(e) => setEditForm((f) => ({ ...f, model: e.target.value }))} placeholder="Model" style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "4px 8px", color: "var(--accent)", fontSize: 12, outline: "none", width: 110 }} />
@@ -1257,7 +1482,7 @@ function PromptCatalog() {
                 )}
                 {!editing && <span style={{ fontSize: 11, color: "var(--dim)" }}>{fmtDate(sel.createdAt)}{sel.imageDate ? ` · img ${sel.imageDate}` : ""}{sel.folder ? ` · 📁 ${sel.folder}` : ""}</span>}
               </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {editing ? (
                   <>
                     <input value={editForm.imageDate || ""} onChange={(e) => setEditForm((f) => ({ ...f, imageDate: e.target.value }))} placeholder="Image date" style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "4px 8px", color: "var(--muted)", fontSize: 11, outline: "none", width: 85 }} />
@@ -1268,16 +1493,60 @@ function PromptCatalog() {
                 ) : (
                   <>
                     <button onClick={() => togglePin(sel.id)} title={sel.pinned ? "Unpin" : "Pin"} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>{sel.pinned ? "Unpin" : "Pin"}</button>
-                    <button onClick={() => duplicateEntry(sel.id)} title="Duplicate" style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>Dup</button>
+                    <button onClick={() => duplicateEntry(sel.id)} title="Copy this version into a separate idea" style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>Dup</button>
                     <button onClick={() => { const name = prompt("Template name:"); if (name) saveTemplate(name, sel.prompt); }} title="Save as template" style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>Tmpl</button>
                     <button onClick={startEdit} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Edit</button>
-                    <button onClick={() => delEntry(sel.id)} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--danger)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Delete</button>
+                    <button onClick={() => delEntry(sel.id)} title={`Move v${sel.versionNo} to the trash`} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--danger)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Delete</button>
                   </>
                 )}
               </div>
             </div>
 
-            {/* Tags + lineage */}
+            <div style={{ flex: 1, overflow: "auto" }}>
+            {/* Versions */}
+            {!sel.deleted && !editing && <VersionStrip versions={liveVersionsOf(sel.ideaId)} selId={sel.id} onPick={openVersion} stepLabel={stepLabel} />}
+            <div style={{ padding: sel.deleted || editing ? "12px 24px" : "0 24px 12px", borderBottom: "1px solid var(--border)", display: "grid", gridTemplateColumns: "92px minmax(0, 1fr)", gap: "5px 10px", fontSize: 12, color: "var(--text)" }}>
+              {STEPS[sel.method] && <>
+                <span style={{ color: "var(--muted)" }}>Made by</span><span>{METHODS[sel.method]}</span>
+                <span style={{ color: "var(--muted)" }}>Started from</span>
+                <span>{entries.some((e) => e.id === sel.parentId && !e.deleted) && !editing ? <button onClick={() => openVersion(sel.parentId)} style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}>{startLabel(sel)}</button> : startLabel(sel)}</span>
+              </>}
+              {!editing && sel.title !== sel.ideaTitle && <><span style={{ color: "var(--muted)" }}>Earlier title</span><span>{sel.title}</span></>}
+              {!editing && <>
+                <span style={{ color: "var(--muted)" }}>{sel.method === "edit" ? "Instruction" : "Prompt"}</span>
+                <span style={{ fontFamily: "var(--mono)", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden", overflowWrap: "anywhere" }}>{sel.prompt}</span>
+              </>}
+              {(editing || sel.changeNote || STEPS[sel.method]) && <>
+                <span style={{ color: "var(--muted)" }}>What and why</span>
+                {editing ? <textarea aria-label="What changed and why" value={editForm.changeNote || ""} onChange={(e) => setEditForm((f) => ({ ...f, changeNote: e.target.value }))} rows={2} style={{ ...inputStyle, fontSize: 12, resize: "vertical" }} /> : <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", color: sel.changeNote ? "var(--text)" : "var(--muted)" }}>{sel.changeNote || "Not recorded"}</span>}
+              </>}
+            </div>
+            {!sel.deleted && !editing && (() => {
+              const hasImage = (sel.outputImages || []).length > 0;
+              const others = liveVersionsOf(sel.ideaId).filter((e) => e.id !== sel.id);
+              const card = { flex: "1 1 180px", textAlign: "left", background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 6, padding: "8px 12px", color: "var(--text)", fontSize: 13, fontFamily: "inherit" };
+              const hint = { fontSize: 11, color: "var(--muted)", marginTop: 2 };
+              return (
+                <div style={{ padding: "10px 24px 12px", borderBottom: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)" }}>New iteration from v{sel.versionNo}</span>
+                    {others.length > 0 && (
+                      <select aria-label="Compare the prompt with another version" value="" onChange={(e) => setDiffIds([e.target.value, sel.id])} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", fontSize: 11, padding: "3px 6px" }}>
+                        <option value="" disabled>Compare prompt with…</option>
+                        {others.map((e) => <option key={e.id} value={e.id}>v{e.versionNo}</option>)}
+                      </select>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button onClick={() => startIteration("rewrite")} style={{ ...card, cursor: "pointer" }}>Rewrite the prompt<div style={hint}>Opens with this prompt filled in</div></button>
+                    <button onClick={() => startIteration("edit")} disabled={!hasImage} style={{ ...card, cursor: hasImage ? "pointer" : "default", color: hasImage ? "var(--text)" : "var(--muted)" }}>Edit this image<div style={hint}>{hasImage ? "Attaches the image, asks for the instruction" : `v${sel.versionNo} has no image yet. Add one with Edit.`}</div></button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Tags */}
+            {(editing || sel.tags.length > 0) && (
             <div style={{ padding: "6px 24px", borderBottom: "1px solid var(--border)", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", minHeight: 28 }}>
               {editing ? (
                 <TagInput tags={editForm.tags} onChange={(t) => setEditForm((f) => ({ ...f, tags: t }))} tagColors={tagColors} />
@@ -1286,16 +1555,13 @@ function PromptCatalog() {
                   {sel.tags.length > 0 && sel.tags.map((tg) => (
                     <span key={tg} style={{ background: tagColors[tg] ? tagColors[tg] + "22" : "var(--input-bg)", color: tagColors[tg] || "var(--muted)", padding: "1px 9px", borderRadius: 3, fontSize: 11, border: tagColors[tg] ? `1px solid ${tagColors[tg]}44` : "none" }}>{tg}</span>
                   ))}
-                  {(() => { const lin = getLineage(sel); return (<>
-                    {lin.ancestors.length > 0 && <span style={{ fontSize: 10, color: "var(--dim)" }}>← {lin.ancestors.map((a) => <button key={a.id} onClick={() => setSelId(a.id)} style={{ background: "none", border: "none", color: "var(--accent)", fontSize: 10, cursor: "pointer", padding: 0, textDecoration: "underline" }}>{a.title}</button>)}</span>}
-                    {lin.children.length > 0 && <span style={{ fontSize: 10, color: "var(--dim)" }}>→ {lin.children.map((c) => <button key={c.id} onClick={() => setSelId(c.id)} style={{ background: "none", border: "none", color: "var(--accent)", fontSize: 10, cursor: "pointer", padding: 0, textDecoration: "underline" }}>{c.title}</button>)}</span>}
-                  </>); })()}
                 </>
               )}
             </div>
+            )}
 
             {/* Tabs */}
-            <div style={{ display: "flex", borderBottom: "1px solid var(--border)", padding: "0 24px" }}>
+            <div style={{ display: "flex", borderBottom: "1px solid var(--border)", padding: "0 24px", position: "sticky", top: 0, zIndex: 5, background: "var(--bg)" }}>
               {[{ key: "output", label: `Generated${(sel.outputImages || []).length > 1 ? ` (${sel.outputImages.length})` : ""}` }, { key: "ref", label: `Reference${(sel.refImages || []).length > 1 ? ` (${sel.refImages.length})` : ""}` }, { key: "prompt", label: "Prompt" }, { key: "notes", label: "Notes" }].map((t) => {
                 const active = tab === t.key;
                 return <button key={t.key} onClick={() => setTab(t.key)} style={{ background: "none", border: "none", borderBottom: active ? "2px solid var(--accent)" : "2px solid transparent", color: active ? "var(--text2)" : "var(--dim)", padding: "10px 14px", fontSize: 13, cursor: "pointer", fontWeight: active ? 600 : 400, marginBottom: -1 }}>{t.label}</button>;
@@ -1303,7 +1569,7 @@ function PromptCatalog() {
             </div>
 
             {/* Content */}
-            <div style={{ flex: 1, overflow: "auto" }}>
+            <div>
               {tab === "output" && (
                 <div style={{ padding: 24, background: "var(--bg2)", minHeight: "100%" }}>
                   {editing ? (
@@ -1364,11 +1630,12 @@ function PromptCatalog() {
                 </div>
               )}
             </div>
+            </div>
           </>
         ) : showForm ? (
           <div style={{ flex: 1, overflow: "auto", padding: "24px 32px" }}>
             <div style={{ maxWidth: 700 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20, paddingLeft: 16 }}>
                 <span style={{ fontSize: 17, fontWeight: 600, color: "var(--text2)" }}>New Entry</span>
                 <button onClick={() => setShowForm(false)} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "4px 14px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
               </div>
