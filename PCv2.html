@@ -199,13 +199,15 @@ function withIdeas(list) {
   return changed ? out : list;
 }
 
-// ── File names: 261219-003_raw.png is the original, 261219-003_v03b.png is the second image of v3 ──
+// ── File names: 261219-003_raw.png is the original, 261219-003_v003b.png is the second image of v3 ──
 const RAW_NAME = /^(.+)_raw(\.[^.]+)?$/i;
 const VERSION_NAME = /^(.+)_v(\d{2,})([a-z]+)(\.[^.]+)?$/i;
 const toLetters = (n) => (n >= 26 ? toLetters(Math.floor(n / 26) - 1) : "") + String.fromCharCode(97 + (n % 26));
 const fromLetters = (s) => [...s.toLowerCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 96, 0) - 1;
-const nameStem = (base, versionNo) => `${base}_v${String(versionNo).padStart(2, "0")}`;
-const letterIndex = (img, stem) => { const m = VERSION_NAME.exec(img.filename || ""); return m && `${m[1]}_v${m[2]}`.toLowerCase() === stem.toLowerCase() ? fromLetters(m[3]) : -1; };
+const nameStem = (base, versionNo) => `${base}_v${String(versionNo).padStart(3, "0")}`;
+// Also reads names with fewer digits, such as _v03b, so an image keeps its letter when it is renamed.
+const letterIndex = (img, base, versionNo) => { const m = VERSION_NAME.exec(img.filename || ""); return m && m[1].toLowerCase() === base.toLowerCase() && Number(m[2]) === versionNo ? fromLetters(m[3]) : -1; };
+const fitsName = (img, base, versionNo) => letterIndex(img, base, versionNo) >= 0 && img.filename.toLowerCase().startsWith(nameStem(base, versionNo).toLowerCase());
 
 // The original's name without "_raw", taken from the earliest version that has it.
 function originalName(draft, family) {
@@ -218,10 +220,13 @@ function originalName(draft, family) {
 // Names images added from a file (they carry sourceName). Names typed by hand and names that already fit stay.
 function nameImages(images, base, versionNo) {
   if (!base) return images;
-  const stem = nameStem(base, versionNo), taken = new Set();
-  const fits = images.map((img) => { const n = letterIndex(img, stem); if (n < 0 || taken.has(n)) return false; taken.add(n); return true; });
+  const taken = new Set();
+  const claim = (img) => { const n = letterIndex(img, base, versionNo); if (n < 0 || taken.has(n)) return -1; taken.add(n); return n; };
+  const letters = images.map((img) => fitsName(img, base, versionNo) ? claim(img) : -1);
+  const fits = letters.map((n) => n >= 0);
+  images.forEach((img, i) => { if (!fits[i] && img.sourceName) letters[i] = claim(img); });
   let last = Math.max(-1, ...taken);
-  return images.map((img, i) => fits[i] || !img.sourceName ? img : { ...img, filename: stem + toLetters(++last) + (/\.[^.]+$/.exec(img.sourceName)?.[0].toLowerCase() || "") });
+  return images.map((img, i) => fits[i] || !img.sourceName ? img : { ...img, filename: nameStem(base, versionNo) + toLetters(letters[i] >= 0 ? letters[i] : ++last) + (/\.[^.]+$/.exec(img.sourceName)?.[0].toLowerCase() || "") });
 }
 
 const imageIdsOf = (entry) => [...(entry?.outputImages || []), ...(entry?.refImages || [])].map((i) => i.imageId).filter(Boolean);
@@ -374,12 +379,12 @@ function MultiImageUpload({ images, onChange, label, naming }) {
       {naming && (() => {
         const line = { fontSize: 11, color: "var(--muted)", marginTop: 8 };
         if (!naming.base) return <div style={line}>To get suggested file names, add your original (its name ends in _raw) as a reference image.</div>;
-        const stem = nameStem(naming.base, naming.versionNo);
-        const next = stem + toLetters(Math.max(-1, ...images.map((i) => letterIndex(i, stem))) + 1);
+        const { base, versionNo } = naming;
+        const next = nameStem(base, versionNo) + toLetters(Math.max(-1, ...images.map((i) => letterIndex(i, base, versionNo))) + 1);
         return (
           <>
             <div style={{ ...line, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}><span>{images.length ? "Next image:" : "Name for this image:"} <span style={{ fontFamily: "var(--mono)", color: "var(--text)" }}>{next}</span></span><CopyName key={next} name={next} /></div>
-            {images.some((i) => letterIndex(i, stem) < 0) && <button type="button" onClick={() => onChange(images.map((i) => ({ ...i, sourceName: i.sourceName || i.filename || "image" })))} style={{ ...line, display: "block", background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}>Use suggested names</button>}
+            {images.some((i) => !fitsName(i, base, versionNo)) && <button type="button" onClick={() => onChange(images.map((i) => ({ ...i, sourceName: i.sourceName || i.filename || "image" })))} style={{ ...line, display: "block", background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}>Use suggested names</button>}
             {naming.clash && <div style={{ ...line, color: "var(--danger)" }}>"{naming.clash}" also uses the original {naming.base}, so names can repeat. Keep one idea per original.</div>}
           </>
         );
