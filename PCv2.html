@@ -345,6 +345,57 @@ function VersionStrip({ versions, selId, onPick, stepLabel }) {
   );
 }
 
+function ComparePane({ entry, versions, startImage, showIdea, stepLabel, onPick, onZoom }) {
+  const [index, setIndex] = useState(startImage);
+  const pictures = entry.outputImages || [];
+  const shown = pictures[index] || pictures[0];
+  const small = { fontSize: 12, color: "var(--muted)", marginTop: 2, overflowWrap: "anywhere" };
+  return (
+    <div style={{ minWidth: 0 }}>
+      {showIdea && <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)", marginBottom: 4, overflowWrap: "anywhere" }}>{entry.ideaTitle}</div>}
+      <select aria-label={`Version of ${entry.ideaTitle} to compare`} value={entry.id} onChange={(e) => onPick(e.target.value)} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--text)", fontSize: 13, fontWeight: 600, padding: "4px 6px", maxWidth: "100%" }}>
+        {versions.map((v) => <option key={v.id} value={v.id}>v{v.versionNo}</option>)}
+      </select>
+      <div style={{ height: "min(50vh, 60vw)", minHeight: 160, margin: "8px 0", background: "var(--bg2)", borderRadius: 6, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
+        {shown ? <LazyImage key={shown.imageId} imageId={shown.imageId} thumb={shown.thumb} alt={`${entry.ideaTitle} v${entry.versionNo}`} style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", cursor: "zoom-in" }} onClick={async () => { const full = await loadImage(shown.imageId); if (full) onZoom(full); }} /> : <span style={{ color: "var(--muted)", fontSize: 13 }}>No image</span>}
+      </div>
+      {pictures.length > 1 && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+          {pictures.map((img, i) => (
+            <button key={i} aria-pressed={img === shown} aria-label={`Show image ${i + 1} of v${entry.versionNo}`} onClick={() => setIndex(i)} style={{ padding: 2, background: "none", border: `2px solid ${img === shown ? "var(--accent)" : "var(--border2)"}`, borderRadius: 5, cursor: "pointer" }}><img src={img.thumb} alt="" style={{ display: "block", width: 40, height: 40, objectFit: "cover", borderRadius: 3 }} /></button>
+          ))}
+        </div>
+      )}
+      {shown?.filename && <div style={{ ...small, fontFamily: "var(--mono)", fontSize: 11 }}>{shown.filename}</div>}
+      <div style={small}>{stepLabel(entry)}{entry.model ? ` · ${entry.model}` : ""}</div>
+      {entry.changeNote && <div style={{ ...small, color: "var(--text)", whiteSpace: "pre-wrap" }}>{entry.changeNote}</div>}
+    </div>
+  );
+}
+
+function PromptChanges({ a, b, names }) {
+  const diff = useMemo(() => wordDiff(a, b), [a, b]);
+  const words = (s) => s.split(/\s+/).filter(Boolean).length;
+  const kept = diff.filter((d) => d.type === "same" && d.text.trim()).length;
+  const text = { fontFamily: "var(--mono)", fontSize: 12.5, lineHeight: 1.8, whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0, color: "var(--text)" };
+  const hint = { fontSize: 12, color: "var(--muted)", marginBottom: 8 };
+  if (a === b) return <><div style={hint}>Both have the same prompt.</div><pre style={text}>{a}</pre></>;
+  // An edit instruction against a full prompt shares almost no words, and marking every word would be unreadable.
+  if (kept / Math.max(words(a), words(b)) < 0.3) return (
+    <>
+      <div style={hint}>The wording is mostly different, so both are shown in full.</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 16 }}><pre style={text}>{a}</pre><pre style={text}>{b}</pre></div>
+    </>
+  );
+  const mark = { add: { background: "#22c55e33", textDecoration: "none" }, del: { background: "#ef444433", textDecoration: "line-through" } };
+  return (
+    <>
+      <div style={hint}><del style={{ ...mark.del, padding: "1px 4px" }}>only in {names[0]}</del> <ins style={{ ...mark.add, padding: "1px 4px" }}>only in {names[1]}</ins></div>
+      <pre style={text}>{diff.map((d, i) => d.type === "add" ? <ins key={i} style={mark.add}>{d.text}</ins> : d.type === "del" ? <del key={i} style={mark.del}>{d.text}</del> : <span key={i}>{d.text}</span>)}</pre>
+    </>
+  );
+}
+
 function IterationForm({ draft, setDraft, parent, number, inputStyle, tagColors, onSave, onCancel }) {
   const set = (k) => (v) => setDraft((d) => ({ ...d, [k]: v }));
   const isEdit = draft.method === "edit";
@@ -1135,6 +1186,7 @@ function PromptCatalog() {
         if (rows[next]) openVersion(rows[next].open);
       }
       if (e.key === "e" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (sel && !editing) startEdit(); }
+      if (e.key === "Escape" && diffIds && !zoomImg) setDiffIds(null);
       if (e.key === "Escape" && editing) cancelEdit();
     };
     window.addEventListener("keydown", handler);
@@ -1298,7 +1350,7 @@ function PromptCatalog() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
               <span style={{ fontSize: 12, color: "var(--text)", fontWeight: 500 }}>{bulkIds.size} selected</span>
               <div style={{ display: "flex", gap: 6 }}>
-                <button onClick={() => { if (bulkIds.size === 2 && leaveIteration()) setDiffIds([...bulkIds].map((id) => liveVersionsOf(id).pop()?.id)); }} disabled={bulkIds.size !== 2} style={{ background: "none", border: "none", color: bulkIds.size === 2 ? "var(--accent)" : "var(--dimmer)", fontSize: 11, cursor: bulkIds.size === 2 ? "pointer" : "default", padding: 0 }}>Diff</button>
+                <button onClick={() => { if (bulkIds.size === 2 && leaveIteration()) setDiffIds([...bulkIds].map((id) => liveVersionsOf(id).pop()?.id)); }} disabled={bulkIds.size !== 2} style={{ background: "none", border: "none", color: bulkIds.size === 2 ? "var(--accent)" : "var(--dimmer)", fontSize: 11, cursor: bulkIds.size === 2 ? "pointer" : "default", padding: 0 }}>Compare</button>
                 <button onClick={() => { setBulkIds(new Set()); setBulkAction(null); setBulkValue(""); }} style={{ background: "none", border: "none", color: "var(--dim)", cursor: "pointer", fontSize: 12, padding: 0 }}>Clear</button>
               </div>
             </div>
@@ -1446,19 +1498,23 @@ function PromptCatalog() {
           const a = entries.find((e) => e.id === diffIds[0]);
           const b = entries.find((e) => e.id === diffIds[1]);
           if (!a || !b) return null;
-          const diff = wordDiff(a.prompt, b.prompt);
+          const sameIdea = a.ideaId === b.ideaId;
+          const name = (e) => sameIdea ? `v${e.versionNo}` : `${e.ideaTitle} v${e.versionNo}`;
+          // When one was made by editing the other, start on the image that was edited.
+          const startImage = (e, other) => other.parentId === e.id && other.sourceImage ? other.sourceImage - 1 : 0;
+          const pane = (e, other, side) => <ComparePane key={`${side}-${e.id}`} entry={e} versions={liveVersionsOf(e.ideaId)} startImage={startImage(e, other)} showIdea={!sameIdea} stepLabel={stepLabel} onPick={(id) => setDiffIds(side === 0 ? [id, b.id] : [a.id, id])} onZoom={setZoomImg} />;
           return (
-            <div style={{ flex: 1, display: "flex", flexDirection: "column" }}>
-              <div style={{ padding: "10px 24px 10px 52px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <span style={{ fontSize: 14, fontWeight: 600, color: "var(--text2)" }}>Prompt changes: {a.ideaTitle} v{a.versionNo} → {b.ideaTitle} v{b.versionNo}</span>
+            <div style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
+              <div style={{ padding: "10px 24px 10px 52px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text2)" }}>{sameIdea ? `Compare ${a.ideaTitle}` : "Compare two ideas"}</span>
                 <button onClick={() => setDiffIds(null)} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Close</button>
               </div>
-              <div style={{ flex: 1, overflow: "auto", padding: 24 }}>
-                <pre style={{ fontFamily: "var(--mono)", fontSize: 12.5, lineHeight: 1.8, whiteSpace: "pre-wrap", wordBreak: "break-word", margin: 0 }}>
-                  {diff.map((d, i) => (
-                    <span key={i} style={{ background: d.type === "add" ? "#22c55e33" : d.type === "del" ? "#ef444433" : "transparent", color: d.type === "add" ? "#22c55e" : d.type === "del" ? "#ef4444" : "var(--muted)", textDecoration: d.type === "del" ? "line-through" : "none" }}>{d.text}</span>
-                  ))}
-                </pre>
+              <div style={{ flex: 1, overflow: "auto", padding: "16px 24px 24px" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 16 }}>{pane(a, b, 0)}{pane(b, a, 1)}</div>
+                <div style={{ borderTop: "1px solid var(--border)", marginTop: 16, paddingTop: 12 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)", marginBottom: 6 }}>Prompt changes</div>
+                  <PromptChanges a={a.prompt} b={b.prompt} names={[name(a), name(b)]} />
+                </div>
               </div>
             </div>
           );
@@ -1531,9 +1587,9 @@ function PromptCatalog() {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
                     <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)" }}>New iteration from v{sel.versionNo}</span>
                     {others.length > 0 && (
-                      <select aria-label="Compare the prompt with another version" value="" onChange={(e) => setDiffIds([e.target.value, sel.id])} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", fontSize: 11, padding: "3px 6px" }}>
-                        <option value="" disabled>Compare prompt with…</option>
-                        {others.map((e) => <option key={e.id} value={e.id}>v{e.versionNo}</option>)}
+                      <select aria-label="Compare with another version" value="" onChange={(e) => { const other = others.find((x) => x.id === e.target.value); setDiffIds(other.versionNo < sel.versionNo ? [other.id, sel.id] : [sel.id, other.id]); }} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", fontSize: 11, padding: "3px 6px" }}>
+                        <option value="" disabled>Compare with…</option>
+                        {others.map((e) => <option key={e.id} value={e.id}>v{e.versionNo}{e.id === sel.parentId ? " (started from)" : ""}</option>)}
                       </select>
                     )}
                   </div>
