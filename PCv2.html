@@ -78,7 +78,7 @@ async function idbListKeys(prefix) {
 const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
 
-const STORE = { entries: "pc-entries-v4", tagColors: "pc-tag-colors", templates: "pc-templates", theme: "pc-theme", folders: "pc-folders", syncLog: "pc-sync-log" };
+const STORE = { entries: "pc-entries-v4", tagColors: "pc-tag-colors", templates: "pc-templates", theme: "pc-theme", folders: "pc-folders", syncLog: "pc-sync-log", folded: "pc-folded" };
 const DEVICE_NAME = /iPhone|iPad/.test(navigator.userAgent) ? "iOS" : /Android/.test(navigator.userAgent) ? "Android" : /Mac/.test(navigator.userAgent) ? "Mac" : /Win/.test(navigator.userAgent) ? "Windows" : "Desktop";
 const TAG_PALETTE = ["#ef4444","#f97316","#eab308","#22c55e","#06b6d4","#3b82f6","#8b5cf6","#ec4899","#f43f5e","#14b8a6","#a855f7","#64748b"];
 const BLOCK_COLORS = { Subject: "#f97316", Clothing: "#eab308", Action: "#22c55e", Context: "#06b6d4", Style: "#8b5cf6", Camera: "#3b82f6", Composition: "#ec4899", Text: "#64748b", Anchor: "#14b8a6" };
@@ -144,14 +144,15 @@ function wordDiff(a, b) {
 }
 
 function newEntry(overrides = {}) {
-  return { id: uid(), title: "", prompt: "", tags: [], model: "", outputImages: [], refImages: [], imageDate: "", notes: "", pinned: false, parentId: null, parentNo: null, ideaId: null, ideaTitle: null, versionNo: null, method: null, sourceImage: null, changeNote: "", deleted: false, sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now(), folder: "", highlights: [], ...overrides };
+  return { id: uid(), title: "", prompt: "", tags: [], model: "", outputImages: [], refImages: [], imageDate: "", notes: "", pinned: false, parentId: null, parentNo: null, ideaId: null, ideaTitle: null, versionNo: null, conceptNo: null, method: null, sourceImage: null, changeNote: "", deleted: false, sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now(), folder: "", highlights: [], ...overrides };
 }
 // outputImages entries: { imageId, thumb, filename }
 
 // ── Ideas and versions ──
-// Every entry is one version of an idea. Versions of an idea share ideaId, ideaTitle, pinned, folder and sortOrder.
-const METHODS = { new: "New prompt", rewrite: "Rewritten prompt", edit: "Edited image", copy: "Copy of an earlier version" };
-const STEPS = { rewrite: "Rewrite of", edit: "Edit of", copy: "Copy of" };
+// Every entry is one version of an idea. Versions of an idea share ideaId, ideaTitle, conceptNo, pinned, folder and sortOrder.
+// Ideas made from the same original are its concepts, numbered c01, c02 and so on.
+const METHODS = { new: "New prompt", rewrite: "Rewritten prompt", edit: "Edited image", copy: "Copy of an earlier version", concept: "New concept from an image" };
+const STEPS = { rewrite: "Rewrite of", edit: "Edit of", copy: "Copy of", concept: "From" };
 
 const topVersion = (versions) => Math.max(0, ...versions.map((e) => Math.max(e.versionNo || 0, e.ideaTop || 0)));
 
@@ -189,6 +190,7 @@ function withIdeas(list) {
       parentNo: e.parentNo || numbers.get(e.parentId) || null,
     }));
   }
+  numberConcepts(groups, fixed);
   let changed = false;
   const out = list.map((e) => {
     const f = fixed.get(e.id);
@@ -199,15 +201,15 @@ function withIdeas(list) {
   return changed ? out : list;
 }
 
-// ── File names: 261219-003_raw.png is the original, 261219-003_v003b.png is the second image of v3 ──
+// ── File names: 261219-003_raw.png is the original, 261219-003_c02_v003b.png is the second image of concept 2, v3 ──
 const RAW_NAME = /^(.+)_raw(\.[^.]+)?$/i;
-const VERSION_NAME = /^(.+)_v(\d{2,})([a-z]+)(\.[^.]+)?$/i;
+const VERSION_NAME = /^(.+?)(?:_c(\d{2,}))?_v(\d{2,})([a-z]+)(\.[^.]+)?$/i;
 const toLetters = (n) => (n >= 26 ? toLetters(Math.floor(n / 26) - 1) : "") + String.fromCharCode(97 + (n % 26));
 const fromLetters = (s) => [...s.toLowerCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 96, 0) - 1;
-const nameStem = (base, versionNo) => `${base}_v${String(versionNo).padStart(3, "0")}`;
-// Also reads names with fewer digits, such as _v03b, so an image keeps its letter when it is renamed.
-const letterIndex = (img, base, versionNo) => { const m = VERSION_NAME.exec(img.filename || ""); return m && m[1].toLowerCase() === base.toLowerCase() && Number(m[2]) === versionNo ? fromLetters(m[3]) : -1; };
-const fitsName = (img, base, versionNo) => letterIndex(img, base, versionNo) >= 0 && img.filename.toLowerCase().startsWith(nameStem(base, versionNo).toLowerCase());
+const nameStem = ({ base, conceptNo, versionNo }) => `${base}_${cc(conceptNo)}_v${String(versionNo).padStart(3, "0")}`;
+// Also reads earlier forms of the name, such as _v03b, so an image keeps its letter when it is renamed.
+const letterIndex = (img, { base, conceptNo, versionNo }) => { const m = VERSION_NAME.exec(img.filename || ""); return m && m[1].toLowerCase() === base.toLowerCase() && (!m[2] || Number(m[2]) === conceptNo) && Number(m[3]) === versionNo ? fromLetters(m[4]) : -1; };
+const fitsName = (img, naming) => letterIndex(img, naming) >= 0 && img.filename.toLowerCase().startsWith(nameStem(naming).toLowerCase());
 
 // The original's name without "_raw", taken from the earliest version that has it.
 function originalName(draft, family) {
@@ -218,15 +220,42 @@ function originalName(draft, family) {
 }
 
 // Names images added from a file (they carry sourceName). Names typed by hand and names that already fit stay.
-function nameImages(images, base, versionNo) {
-  if (!base) return images;
+function nameImages(images, naming) {
+  if (!naming.base) return images;
   const taken = new Set();
-  const claim = (img) => { const n = letterIndex(img, base, versionNo); if (n < 0 || taken.has(n)) return -1; taken.add(n); return n; };
-  const letters = images.map((img) => fitsName(img, base, versionNo) ? claim(img) : -1);
+  const claim = (img) => { const n = letterIndex(img, naming); if (n < 0 || taken.has(n)) return -1; taken.add(n); return n; };
+  const letters = images.map((img) => fitsName(img, naming) ? claim(img) : -1);
   const fits = letters.map((n) => n >= 0);
   images.forEach((img, i) => { if (!fits[i] && img.sourceName) letters[i] = claim(img); });
   let last = Math.max(-1, ...taken);
-  return images.map((img, i) => fits[i] || !img.sourceName ? img : { ...img, filename: nameStem(base, versionNo) + toLetters(letters[i] >= 0 ? letters[i] : ++last) + (/\.[^.]+$/.exec(img.sourceName)?.[0].toLowerCase() || "") });
+  return images.map((img, i) => fits[i] || !img.sourceName ? img : { ...img, filename: nameStem(naming) + toLetters(letters[i] >= 0 ? letters[i] : ++last) + (/\.[^.]+$/.exec(img.sourceName)?.[0].toLowerCase() || "") });
+}
+
+const cc = (conceptNo) => `c${String(conceptNo).padStart(2, "0")}`;
+
+// Adds conceptNo to every version whose original is known. Settled numbers stay; on a clash the later idea moves on.
+function numberConcepts(groups, fixed) {
+  const ideas = new Map();
+  for (const [ideaId, group] of groups) {
+    const versions = group.map((e) => ({ ...e, ...fixed.get(e.id) }));
+    ideas.set(ideaId, { ideaId, versions, base: originalName(null, versions), created: Math.min(...versions.map((e) => e.createdAt || 0)), conceptNo: versions.find((e) => e.conceptNo)?.conceptNo || null });
+  }
+  const ideaOfEntry = new Map([...ideas.values()].flatMap((i) => i.versions.map((e) => [e.id, i])));
+  const baseOf = (idea, seen = new Set()) => {
+    if (!idea || idea.base || seen.has(idea)) return idea?.base || null;
+    seen.add(idea);
+    return baseOf(ideaOfEntry.get(idea.versions.find((e) => e.method === "concept")?.parentId), seen);
+  };
+  const byBase = new Map();
+  ideas.forEach((i) => { const base = baseOf(i); if (base) { if (!byBase.has(base)) byBase.set(base, []); byBase.get(base).push(i); } });
+  byBase.forEach((list) => {
+    list.sort((a, b) => a.created - b.created);
+    let top = Math.max(0, ...list.flatMap((i) => i.versions.map((e) => Math.max(e.conceptNo || 0, e.conceptTop || 0))));
+    const used = new Set();
+    const settled = list.map((i) => { if (!i.conceptNo || used.has(i.conceptNo)) return false; used.add(i.conceptNo); return true; });
+    list.forEach((i, n) => { if (!settled[n]) i.conceptNo = ++top; });
+  });
+  ideas.forEach((i) => i.versions.forEach((e) => { fixed.get(e.id).conceptNo = i.conceptNo; }));
 }
 
 const imageIdsOf = (entry) => [...(entry?.outputImages || []), ...(entry?.refImages || [])].map((i) => i.imageId).filter(Boolean);
@@ -324,7 +353,7 @@ function CopyName({ name }) {
   return <button type="button" onClick={copy} title="Copies the name without the file extension" style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 3, color: "var(--muted)", padding: "2px 7px", fontSize: 11, cursor: "pointer", flexShrink: 0, whiteSpace: "nowrap" }}><span aria-live="polite">{state || "Copy name"}</span></button>;
 }
 
-// naming is { base, versionNo, clash } for generated images, and absent for reference images.
+// naming is { base, conceptNo, versionNo } for generated images, and absent for reference images.
 function MultiImageUpload({ images, onChange, label, naming }) {
   const ref = useRef(null);
   const [uploading, setUploading] = useState(false);
@@ -379,13 +408,11 @@ function MultiImageUpload({ images, onChange, label, naming }) {
       {naming && (() => {
         const line = { fontSize: 11, color: "var(--muted)", marginTop: 8 };
         if (!naming.base) return <div style={line}>To get suggested file names, add your original (its name ends in _raw) as a reference image.</div>;
-        const { base, versionNo } = naming;
-        const next = nameStem(base, versionNo) + toLetters(Math.max(-1, ...images.map((i) => letterIndex(i, base, versionNo))) + 1);
+        const next = nameStem(naming) + toLetters(Math.max(-1, ...images.map((i) => letterIndex(i, naming))) + 1);
         return (
           <>
             <div style={{ ...line, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}><span>{images.length ? "Next image:" : "Name for this image:"} <span style={{ fontFamily: "var(--mono)", color: "var(--text)" }}>{next}</span></span><CopyName key={next} name={next} /></div>
-            {images.some((i) => !fitsName(i, base, versionNo)) && <button type="button" onClick={() => onChange(images.map((i) => ({ ...i, sourceName: i.sourceName || i.filename || "image" })))} style={{ ...line, display: "block", background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}>Use suggested names</button>}
-            {naming.clash && <div style={{ ...line, color: "var(--danger)" }}>"{naming.clash}" also uses the original {naming.base}, so names can repeat. Keep one idea per original.</div>}
+            {images.some((i) => !fitsName(i, naming)) && <button type="button" onClick={() => onChange(images.map((i) => ({ ...i, sourceName: i.sourceName || i.filename || "image" })))} style={{ ...line, display: "block", background: "none", border: "none", padding: 0, color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}>Use suggested names</button>}
           </>
         );
       })()}
@@ -420,7 +447,7 @@ function ComparePane({ entry, versions, startImage, showIdea, stepLabel, onPick,
   const small = { fontSize: 12, color: "var(--muted)", marginTop: 2, overflowWrap: "anywhere" };
   return (
     <div style={{ minWidth: 0 }}>
-      {showIdea && <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)", marginBottom: 4, overflowWrap: "anywhere" }}>{entry.ideaTitle}</div>}
+      {showIdea && <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)", marginBottom: 4, overflowWrap: "anywhere" }}>{entry.ideaTitle}{entry.conceptNo ? ` ${cc(entry.conceptNo)}` : ""}</div>}
       <select aria-label={`Version of ${entry.ideaTitle} to compare`} value={entry.id} onChange={(e) => onPick(e.target.value)} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--text)", fontSize: 13, fontWeight: 600, padding: "4px 6px", maxWidth: "100%" }}>
         {versions.map((v) => <option key={v.id} value={v.id}>v{v.versionNo}</option>)}
       </select>
@@ -464,30 +491,41 @@ function PromptChanges({ a, b, names }) {
   );
 }
 
-function IterationForm({ draft, setDraft, parent, number, inputStyle, tagColors, naming, onImages, onSave, onCancel }) {
+function IterationForm({ draft, setDraft, parent, original, number, conceptNo, inputStyle, tagColors, naming, onImages, onSave, onCancel }) {
   const set = (k) => (v) => setDraft((d) => ({ ...d, [k]: v }));
   const isEdit = draft.method === "edit";
   const ready = !!draft.prompt.trim();
   const label = { fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 4 };
-  const pictures = parent.outputImages || [];
+  const isConcept = draft.method === "concept";
+  const from = `${parent.conceptNo ? `${cc(parent.conceptNo)} ` : ""}v${parent.versionNo}`;
+  // sourceImage 0 is the original; 1 and up are the images of the version the operator came from.
+  const pictures = (parent.outputImages || []).map((img, i) => ({ img, value: i + 1, label: `${from}${(parent.outputImages || []).length > 1 ? ` image ${i + 1}` : ""}` }));
+  if (isConcept && original) pictures.unshift({ img: original, value: 0, label: "Original" });
   return (
     <div style={{ flex: 1, overflow: "auto", padding: "24px 32px" }}>
       <div style={{ maxWidth: 700 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 20, paddingLeft: 16 }}>
           <div>
-            <div style={{ fontSize: 17, fontWeight: 600, color: "var(--text2)" }}>{parent.ideaTitle} v{number}</div>
-            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>{isEdit ? "Edit of an image from" : "Rewrite of the prompt from"} v{parent.versionNo}</div>
+            <div style={{ fontSize: 17, fontWeight: 600, color: "var(--text2)" }}>{isConcept ? `New concept${conceptNo ? ` ${cc(conceptNo)}` : ""}` : `${parent.ideaTitle} v${number}`}</div>
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>{isConcept ? "A different look, with its own versions" : `${isEdit ? "Edit of an image from" : "Rewrite of the prompt from"} v${parent.versionNo}`}</div>
           </div>
           <button onClick={onCancel} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "4px 14px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {isEdit && (
+          {isConcept && (
             <div>
-              <span style={label}>{pictures.length > 1 ? "Which image did you edit?" : "Image you edited"}</span>
+              <label htmlFor="iter-title" style={label}>Name of this concept</label>
+              <input id="iter-title" autoFocus value={draft.title} onChange={(e) => set("title")(e.target.value)} placeholder="e.g. Harbor, film noir" style={inputStyle} />
+            </div>
+          )}
+          {(isEdit || isConcept) && (
+            <div>
+              <span style={label}>{isConcept ? "What does it start from?" : pictures.length > 1 ? "Which image did you edit?" : "Image you edited"}</span>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {pictures.map((img, i) => (
-                  <button key={i} aria-pressed={draft.sourceImage === i + 1} aria-label={`Image ${i + 1} of v${parent.versionNo}`} onClick={() => set("sourceImage")(i + 1)} style={{ padding: 3, background: "none", border: `2px solid ${draft.sourceImage === i + 1 ? "var(--accent)" : "var(--border2)"}`, borderRadius: 6, cursor: "pointer" }}>
+                {pictures.map(({ img, value, label: text }) => (
+                  <button key={value} aria-pressed={draft.sourceImage === value} onClick={() => set("sourceImage")(value)} style={{ padding: 3, background: "none", border: `2px solid ${draft.sourceImage === value ? "var(--accent)" : "var(--border2)"}`, borderRadius: 6, cursor: "pointer", fontFamily: "inherit" }}>
                     <img src={img.thumb} alt="" style={{ display: "block", width: 84, height: 84, objectFit: "cover", borderRadius: 3 }} />
+                    <span style={{ display: "block", fontSize: 10, color: "var(--muted)", marginTop: 3, maxWidth: 84 }}>{text}</span>
                   </button>
                 ))}
               </div>
@@ -495,10 +533,10 @@ function IterationForm({ draft, setDraft, parent, number, inputStyle, tagColors,
           )}
           <div>
             <label htmlFor="iter-prompt" style={label}>{isEdit ? "Instruction you gave the model" : "Prompt"}</label>
-            <textarea id="iter-prompt" autoFocus value={draft.prompt} onChange={(e) => set("prompt")(e.target.value)} placeholder={isEdit ? "e.g. make the sky darker" : "Paste prompt text…"} rows={isEdit ? 4 : 10} style={{ ...inputStyle, fontFamily: "var(--mono)", fontSize: 12, resize: "vertical" }} />
+            <textarea id="iter-prompt" autoFocus={!isConcept} value={draft.prompt} onChange={(e) => set("prompt")(e.target.value)} placeholder={isEdit ? "e.g. make the sky darker" : "Paste prompt text…"} rows={isEdit ? 4 : 10} style={{ ...inputStyle, fontFamily: "var(--mono)", fontSize: 12, resize: "vertical" }} />
           </div>
           <div>
-            <label htmlFor="iter-why" style={label}>What did you change, and why?</label>
+            <label htmlFor="iter-why" style={label}>{isConcept ? "What are you after? (optional)" : "What did you change, and why?"}</label>
             <textarea id="iter-why" value={draft.changeNote} onChange={(e) => set("changeNote")(e.target.value)} rows={2} style={{ ...inputStyle, fontSize: 12, resize: "vertical" }} />
           </div>
           <div style={{ display: "flex", gap: 20, flexWrap: "wrap" }}>
@@ -514,7 +552,7 @@ function IterationForm({ draft, setDraft, parent, number, inputStyle, tagColors,
             <textarea id="iter-notes" value={draft.notes} onChange={(e) => set("notes")(e.target.value)} rows={2} style={{ ...inputStyle, fontSize: 12, resize: "vertical" }} />
           </div>
           <div><span style={label}>Tags</span><TagInput tags={draft.tags} onChange={set("tags")} tagColors={tagColors} /></div>
-          <button onClick={onSave} disabled={!ready} style={{ background: ready ? "var(--accent)" : "var(--input-bg)", color: ready ? "#fff" : "var(--dimmer)", border: "none", borderRadius: 4, padding: "10px 0", fontSize: 14, fontWeight: 500, cursor: ready ? "pointer" : "default", marginTop: 8 }}>Save v{number}</button>
+          <button onClick={onSave} disabled={!ready} style={{ background: ready ? "var(--accent)" : "var(--input-bg)", color: ready ? "#fff" : "var(--dimmer)", border: "none", borderRadius: 4, padding: "10px 0", fontSize: 14, fontWeight: 500, cursor: ready ? "pointer" : "default", marginTop: 8 }}>{isConcept ? "Save concept" : `Save v${number}`}</button>
         </div>
       </div>
     </div>
@@ -717,6 +755,7 @@ function PromptCatalog() {
   const [tabMap, setTabMap] = useState({});
   const [editing, setEditing] = useState(false);
   const [editForm, setEditForm] = useState(null);
+  const [folded, setFolded] = useState([]); // originals whose concepts are folded away in the list
   const [iterDraft, setIterDraft] = useState(null); // the unsaved next version, or null
   const [bulkIds, setBulkIds] = useState(new Set());
   const [bulkAction, setBulkAction] = useState(null);
@@ -787,6 +826,7 @@ function PromptCatalog() {
       if (th) setTheme(th);
       if (fl) setFolders(fl);
       if (sl) setSyncLog(sl);
+      setFolded((await sGet(STORE.folded)) || []);
       // Storage usage estimate
       try {
         const keys = { keys: await idbListKeys("pc-") };
@@ -812,6 +852,7 @@ function PromptCatalog() {
   }, [syncLog]);
 
   // ── Entry operations ──
+  const commit = async (list) => { const upd = withIdeas(list); setEntries(upd); await persist(upd); };
   const versionsOf = (ideaId) => entries.filter((e) => e.ideaId === ideaId);
   const liveVersionsOf = (ideaId) => versionsOf(ideaId).filter((e) => !e.deleted).sort((a, b) => a.versionNo - b.versionNo);
 
@@ -820,25 +861,25 @@ function PromptCatalog() {
     const id = uid();
     const title = form.title.trim() || `Entry ${new Set(entries.filter((e) => !e.deleted).map((e) => e.ideaId)).size + 1}`;
     const entry = { ...form, id, title, ideaId: id, ideaTitle: title, versionNo: 1, method: "new", prompt: form.prompt.trim(), model: form.model.trim(), imageDate: (form.imageDate || "").trim(), notes: (form.notes || "").trim(), sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now() };
-    const upd = [entry, ...entries];
-    setEntries(upd); setSelId(entry.id); setForm(newEntry()); setShowForm(false);
+    setSelId(entry.id); setForm(newEntry()); setShowForm(false);
     setTabMap((m) => ({ ...m, [entry.id]: "output" }));
-    await persist(upd);
+    await commit([entry, ...entries]);
   };
 
   // ── Iterations ──
   const startIteration = (method) => {
     if (!sel || sel.deleted) return;
-    const isEdit = method === "edit";
-    const prompt = isEdit ? "" : sel.prompt;
-    setIterDraft({ method, startPrompt: prompt, prompt, parentId: sel.id, sourceImage: isEdit ? 1 : null, changeNote: "", outputImages: [], refImages: isEdit ? [] : [...(sel.refImages || [])], model: sel.model || "", imageDate: "", notes: "", tags: [...sel.tags] });
+    const isRewrite = method === "rewrite";
+    const prompt = isRewrite ? sel.prompt : "";
+    const sourceImage = isRewrite ? null : method === "concept" && originalImage(sel.ideaId) ? 0 : 1;
+    setIterDraft({ method, title: "", startPrompt: prompt, prompt, parentId: sel.id, sourceImage, changeNote: "", outputImages: [], refImages: isRewrite ? [...(sel.refImages || [])] : [], model: sel.model || "", imageDate: "", notes: "", tags: [...sel.tags] });
     setEditing(false); setEditForm(null); setDiffIds(null); setShowForm(false);
   };
   // Returns false when the operator chooses to keep writing.
   const leaveIteration = () => {
     if (!iterDraft) return true;
-    const touched = iterDraft.prompt !== iterDraft.startPrompt || iterDraft.changeNote || iterDraft.notes || iterDraft.outputImages.length > 0;
-    if (touched && !confirm("Discard the version you are writing?")) return false;
+    const touched = iterDraft.prompt !== iterDraft.startPrompt || iterDraft.title || iterDraft.changeNote || iterDraft.notes || iterDraft.outputImages.length > 0;
+    if (touched && !confirm(`Discard the ${iterDraft.method === "concept" ? "concept" : "version"} you are writing?`)) return false;
     releaseImages(imageIdsOf(iterDraft));
     setIterDraft(null);
     return true;
@@ -848,18 +889,22 @@ function PromptCatalog() {
     if (!parent || !iterDraft.prompt.trim()) return;
     const { startPrompt, ...draft } = iterDraft;
     const family = versionsOf(parent.ideaId);
-    const edited = draft.method === "edit" ? (parent.outputImages || [])[draft.sourceImage - 1] : null;
-    const now = Date.now();
+    const fromOriginal = draft.method === "concept" && draft.sourceImage === 0;
+    const source = fromOriginal ? originalImage(parent.ideaId) : draft.method === "rewrite" ? null : (parent.outputImages || [])[draft.sourceImage - 1];
+    const now = Date.now(), id = uid();
+    const place = draft.method === "concept" ? (() => {
+      const { conceptNo } = iterNaming(draft);
+      const title = draft.title.trim() || `${parent.ideaTitle} (${conceptNo ? cc(conceptNo) : "new concept"})`;
+      return { title, ideaId: id, ideaTitle: title, versionNo: 1, conceptNo, sortOrder: now, ...(fromOriginal ? { method: "new", parentId: null, sourceImage: null } : { parentNo: parent.versionNo, parentConcept: parent.conceptNo }) };
+    })() : { title: parent.ideaTitle, ideaId: parent.ideaId, ideaTitle: parent.ideaTitle, versionNo: topVersion(family) + 1, conceptNo: parent.conceptNo, parentNo: parent.versionNo, pinned: !!parent.pinned, sortOrder: ideaSortOrder(family) };
     const entry = newEntry({
-      ...draft, prompt: draft.prompt.trim(), changeNote: draft.changeNote.trim(), notes: draft.notes.trim(), model: draft.model.trim(), imageDate: draft.imageDate.trim(),
-      refImages: edited ? [{ ...edited }, ...draft.refImages] : draft.refImages,
-      title: parent.ideaTitle, ideaId: parent.ideaId, ideaTitle: parent.ideaTitle, versionNo: topVersion(family) + 1, parentNo: parent.versionNo,
-      folder: parent.folder || "", pinned: !!parent.pinned, sortOrder: ideaSortOrder(family), createdAt: now, modifiedAt: now,
+      ...draft, id, prompt: draft.prompt.trim(), changeNote: draft.changeNote.trim(), notes: draft.notes.trim(), model: draft.model.trim(), imageDate: draft.imageDate.trim(),
+      refImages: source ? [{ ...source }, ...draft.refImages] : draft.refImages,
+      folder: parent.folder || "", createdAt: now, modifiedAt: now, ...place,
     });
-    const upd = [entry, ...entries];
-    setEntries(upd); setIterDraft(null); setSelId(entry.id);
+    setIterDraft(null); setSelId(entry.id);
     setTabMap((m) => ({ ...m, [entry.id]: "output" }));
-    await persist(upd);
+    await commit([entry, ...entries]);
   };
 
   const openVersion = (id) => {
@@ -883,7 +928,11 @@ function PromptCatalog() {
   // Remaining versions remember the highest number, so a permanently deleted number is never given out again.
   const deleteForGood = async (ids) => {
     const ideas = new Set(entries.filter((e) => ids.has(e.id)).map((e) => e.ideaId));
-    const upd = entries.filter((e) => !ids.has(e.id)).map((e) => ideas.has(e.ideaId) ? { ...e, ideaTop: topVersion(versionsOf(e.ideaId)) } : e);
+    const originals = new Set([...ideas].map((id) => ideaBase.get(id)).filter(Boolean));
+    const upd = entries.filter((e) => !ids.has(e.id)).map((e) => {
+      const base = ideaBase.get(e.ideaId);
+      return ideas.has(e.ideaId) || originals.has(base) ? { ...e, ideaTop: topVersion(versionsOf(e.ideaId)), conceptTop: base ? nextConcept(base) - 1 : undefined } : e;
+    });
     setEntries(upd);
     if (ids.has(selId)) setSelId(upd.find((e) => !e.deleted)?.id || null);
     setEditing(false); setEditForm(null);
@@ -901,11 +950,10 @@ function PromptCatalog() {
     const src = entries.find((e) => e.id === id);
     if (!src) return;
     const newId = uid(), title = src.ideaTitle + " (copy)", now = Date.now();
-    const dup = { ...src, outputImages: (src.outputImages || []).map(({ sourceName, ...img }) => img), id: newId, title, ideaId: newId, ideaTitle: title, versionNo: 1, ideaTop: undefined, method: "new", parentId: null, parentNo: null, sourceImage: null, changeNote: "", createdAt: now, modifiedAt: now, sortOrder: now, deleted: false };
-    const upd = [dup, ...entries];
-    setEntries(upd); setSelId(dup.id);
+    const dup = { ...src, outputImages: (src.outputImages || []).map(({ sourceName, ...img }) => img), id: newId, title, ideaId: newId, ideaTitle: title, versionNo: 1, ideaTop: undefined, conceptNo: null, method: "new", parentId: null, parentNo: null, sourceImage: null, changeNote: "", createdAt: now, modifiedAt: now, sortOrder: now, deleted: false };
+    setSelId(dup.id);
     setTabMap((m) => ({ ...m, [dup.id]: "output" }));
-    await persist(upd);
+    await commit([dup, ...entries]);
   };
 
   const startEdit = () => { if (!sel || iterDraft) return; setEditForm({ ...sel, title: sel.ideaTitle }); setEditing(true); };
@@ -915,13 +963,26 @@ function PromptCatalog() {
     const old = entries.find((e) => e.id === editForm.id);
     const now = Date.now();
     const title = editForm.title.trim() || old.ideaTitle, folder = editForm.folder || "";
-    const upd = entries.map((e) => {
+    const upd = withPictureNames(editForm.outputImages || [], now).map((e) => {
       if (e.id === editForm.id) return { ...editForm, title: title === old.ideaTitle ? old.title : title, ideaTitle: title, folder, prompt: editForm.prompt.trim(), changeNote: (editForm.changeNote || "").trim(), model: editForm.model.trim(), imageDate: (editForm.imageDate || "").trim(), notes: (editForm.notes || "").trim(), modifiedAt: now };
       if (e.ideaId === old.ideaId && (title !== old.ideaTitle || folder !== (old.folder || ""))) return { ...e, title: e.title === old.ideaTitle ? title : e.title, ideaTitle: title, folder, modifiedAt: now };
       return e;
     });
-    setEntries(upd); setEditing(false); setEditForm(null); await persist(upd);
+    setEditing(false); setEditForm(null); await commit(upd);
     await releaseImages(imageIdsOf(old));
+  };
+
+  // A picture kept as a reference in another version takes the new name too.
+  const withPictureNames = (images, now) => {
+    const names = new Map(images.filter((i) => i.imageId && i.filename).map((i) => [i.imageId, i.filename]));
+    return entries.map((e) => (e.refImages || []).some((i) => names.has(i.imageId) && names.get(i.imageId) !== i.filename)
+      ? { ...e, modifiedAt: now, refImages: e.refImages.map((i) => names.has(i.imageId) ? { ...i, filename: names.get(i.imageId) } : i) } : e);
+  };
+  const misnamed = (ideaId) => liveVersionsOf(ideaId).flatMap((e) => { const naming = namingFor(e, ideaId, e.versionNo); return naming.base ? (e.outputImages || []).filter((i) => !fitsName(i, naming)) : []; }).length;
+  const renameIdea = async (ideaId) => {
+    const now = Date.now(), renamed = new Map();
+    liveVersionsOf(ideaId).forEach((e) => renamed.set(e.id, nameImages((e.outputImages || []).map((i) => ({ ...i, sourceName: i.sourceName || i.filename || "image" })), namingFor(e, ideaId, e.versionNo))));
+    await commit(withPictureNames([...renamed.values()].flat(), now).map((e) => renamed.has(e.id) ? { ...e, outputImages: renamed.get(e.id), modifiedAt: now } : e));
   };
 
   // ── Bulk ──
@@ -988,14 +1049,14 @@ function PromptCatalog() {
   };
   const exportMD = () => {
     const live = entries.filter((e) => !e.deleted);
-    const md = live.map((e) => `## ${e.ideaTitle} v${e.versionNo}\n\n**Version:** ${stepLabel(e)}${e.changeNote ? ` | **Change:** ${e.changeNote}` : ""}\n**Model:** ${e.model || "—"} | **Date:** ${fmtDate(e.createdAt)}${e.imageDate ? ` | **Image date:** ${e.imageDate}` : ""}\n**Tags:** ${e.tags.join(", ") || "—"}\n\n### Prompt\n\n${e.prompt}\n${e.notes ? `\n### Notes\n\n${e.notes}\n` : ""}\n---\n`).join("\n");
+    const md = live.map((e) => `## ${fullName(e)}\n\n**Version:** ${stepLabel(e)}${e.changeNote ? ` | **Change:** ${e.changeNote}` : ""}\n**Model:** ${e.model || "—"} | **Date:** ${fmtDate(e.createdAt)}${e.imageDate ? ` | **Image date:** ${e.imageDate}` : ""}\n**Tags:** ${e.tags.join(", ") || "—"}\n\n### Prompt\n\n${e.prompt}\n${e.notes ? `\n### Notes\n\n${e.notes}\n` : ""}\n---\n`).join("\n");
     const blob = new Blob([md], { type: "text/markdown" }); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.md`; document.body.appendChild(a); a.click(); document.body.removeChild(a);
   };
   const exportCSV = () => {
     const live = entries.filter((e) => !e.deleted);
     const esc = (s) => `"${(s || "").replace(/"/g, '""')}"`;
-    const rows = [["title","model","imageDate","createdAt","tags","prompt","notes","outputFilenames","refFilenames","version","madeBy","startedFrom","change"].join(",")];
-    live.forEach((e) => rows.push([esc(e.ideaTitle), esc(e.model), esc(e.imageDate), esc(fmtDate(e.createdAt)), esc(e.tags.join(";")), esc(e.prompt), esc(e.notes), esc((e.outputImages || []).map((i) => i.filename).join(";")), esc((e.refImages || []).map((i) => i.filename).join(";")), esc(`v${e.versionNo}`), esc(METHODS[e.method]), esc(startLabel(e)), esc(e.changeNote)].join(",")));
+    const rows = [["title","model","imageDate","createdAt","tags","prompt","notes","outputFilenames","refFilenames","version","madeBy","startedFrom","change","concept"].join(",")];
+    live.forEach((e) => rows.push([esc(e.ideaTitle), esc(e.model), esc(e.imageDate), esc(fmtDate(e.createdAt)), esc(e.tags.join(";")), esc(e.prompt), esc(e.notes), esc((e.outputImages || []).map((i) => i.filename).join(";")), esc((e.refImages || []).map((i) => i.filename).join(";")), esc(`v${e.versionNo}`), esc(METHODS[e.method]), esc(startLabel(e)), esc(e.changeNote), esc(e.conceptNo ? cc(e.conceptNo) : "")].join(",")));
     const blob = new Blob([rows.join("\n")], { type: "text/csv" }); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.csv`; document.body.appendChild(a); a.click(); document.body.removeChild(a);
   };
   const [importStatus, setImportStatus] = useState(null);
@@ -1166,7 +1227,8 @@ function PromptCatalog() {
     if (!dragId || dragId === targetId) return;
     const target = rows.find((x) => x.id === targetId);
     if (!target) return;
-    const upd = entries.map((x) => x.ideaId === dragId ? { ...x, sortOrder: target.sortOrder - 1 } : x);
+    const base = ideaBase.get(dragId);
+    const upd = entries.map((x) => x.ideaId === dragId || (base && ideaBase.get(x.ideaId) === base) ? { ...x, sortOrder: target.sortOrder - 1 } : x);
     setEntries(upd); setDragId(null); await persist(upd);
   };
 
@@ -1192,6 +1254,21 @@ function PromptCatalog() {
 
   const ideaSortOrder = (versions) => versions.reduce((a, b) => (a.versionNo < b.versionNo ? a : b)).sortOrder;
 
+  const fullName = (e) => `${e.ideaTitle} ${e.conceptNo ? `${cc(e.conceptNo)} ` : ""}v${e.versionNo}`;
+  // The original each idea was made from; a concept without a readable name takes it from the idea it branched from.
+  const ideaBase = useMemo(() => {
+    const families = new Map();
+    entries.forEach((e) => { if (!families.has(e.ideaId)) families.set(e.ideaId, []); families.get(e.ideaId).push(e); });
+    const ideaOf = new Map(entries.map((e) => [e.id, e.ideaId]));
+    const find = (ideaId, seen) => {
+      const family = families.get(ideaId);
+      if (!family || seen.has(ideaId)) return null;
+      seen.add(ideaId);
+      return originalName(null, family) || find(ideaOf.get(family.find((e) => e.method === "concept")?.parentId), seen);
+    };
+    return new Map([...families.keys()].map((id) => [id, find(id, new Set())]));
+  }, [entries]);
+
   // One row per idea; the trash lists single versions, because they are restored one by one.
   const rows = useMemo(() => {
     const matches = liveEntries.filter((e) => {
@@ -1209,7 +1286,7 @@ function PromptCatalog() {
       const versions = all.get(id), latest = versions[versions.length - 1];
       return {
         id, hits, versions, latest, open: hits[hits.length - 1].id,
-        title: showTrash ? `${latest.ideaTitle} v${latest.versionNo}` : latest.ideaTitle,
+        title: showTrash ? fullName(latest) : latest.ideaTitle, base: showTrash ? null : ideaBase.get(latest.ideaId), conceptNo: latest.conceptNo,
         thumb: [...versions].reverse().find((e) => (e.outputImages || [])[0]?.thumb)?.outputImages[0].thumb,
         pinned: versions.some((e) => e.pinned), sortOrder: ideaSortOrder(versions), createdAt: latest.createdAt, imageDate: latest.imageDate, model: latest.model,
       };
@@ -1222,31 +1299,60 @@ function PromptCatalog() {
       return sortDir === "asc" ? av - bv : bv - av;
     });
     return list;
-  }, [liveEntries, filter, searchMatch, sortField, sortDir, activeFolder, folders, showTrash]);
+  }, [liveEntries, filter, searchMatch, sortField, sortDir, activeFolder, folders, showTrash, ideaBase]);
+
+  // Concepts of one original sit together, where the first of them would be.
+  const groups = useMemo(() => {
+    const out = [], byBase = new Map();
+    rows.forEach((row) => {
+      const known = row.base && byBase.get(row.base);
+      if (known) { known.rows.push(row); return; }
+      const group = { key: row.base || row.id, base: row.base, rows: [row] };
+      if (row.base) byBase.set(row.base, group);
+      out.push(group);
+    });
+    out.forEach((g) => g.rows.sort((a, b) => (a.conceptNo || 0) - (b.conceptNo || 0)));
+    return out;
+  }, [rows]);
+  const isFolded = (g) => g.rows.length > 1 && !search && folded.includes(g.base);
+  const orderedRows = groups.flatMap((g) => g.rows);
+  const visibleRows = groups.flatMap((g) => isFolded(g) ? [] : g.rows);
+  const toggleFold = async (base) => { const next = folded.includes(base) ? folded.filter((b) => b !== base) : [...folded, base]; setFolded(next); await sSet(STORE.folded, next); };
+
 
   const sel = entries.find((e) => e.id === selId);
-  const ideaOriginals = useMemo(() => {
-    const families = new Map();
-    entries.filter((e) => !e.deleted).forEach((e) => { if (!families.has(e.ideaId)) families.set(e.ideaId, []); families.get(e.ideaId).push(e); });
-    return [...families].map(([ideaId, family]) => ({ ideaId, title: family[0].ideaTitle, base: originalName(null, family) }));
-  }, [entries]);
+  const nextConcept = (base) => Math.max(0, ...entries.filter((e) => ideaBase.get(e.ideaId) === base).map((e) => Math.max(e.conceptNo || 0, e.conceptTop || 0))) + 1;
+  const originalImage = (ideaId) => versionsOf(ideaId).sort((a, b) => a.versionNo - b.versionNo).flatMap((e) => e.refImages || []).find((i) => RAW_NAME.test(i.filename || ""));
   const namingFor = (draft, ideaId, versionNo) => {
-    const base = originalName(draft, versionsOf(ideaId));
-    return { base, versionNo, clash: base && ideaOriginals.find((i) => i.ideaId !== ideaId && i.base === base)?.title };
+    const family = versionsOf(ideaId);
+    const base = originalName(draft, family) || ideaBase.get(ideaId) || null;
+    return { base, versionNo, conceptNo: family[0]?.conceptNo || (base ? nextConcept(base) : null) };
+  };
+  const iterNaming = (draft) => {
+    const { ideaId } = entries.find((e) => e.id === draft.parentId);
+    if (draft.method !== "concept") return namingFor(draft, ideaId, topVersion(versionsOf(ideaId)) + 1);
+    const base = ideaBase.get(ideaId);
+    return { base, versionNo: 1, conceptNo: base ? nextConcept(base) : null };
   };
   // Naming runs again when a reference image changes, because the original may be added after the generated images.
-  const imageSetter = (setDraft, ideaId, versionNo) => (key) => (images) => setDraft((d) => {
+  const imageSetter = (setDraft, resolve) => (key) => (images) => setDraft((d) => {
     const next = { ...d, [key]: images };
-    return { ...next, outputImages: nameImages(next.outputImages || [], originalName(next, versionsOf(ideaId)), versionNo) };
+    return { ...next, outputImages: nameImages(next.outputImages || [], resolve(next)) };
   });
+  const formNaming = (d) => namingFor(d, null, 1);
+  const editNaming = (d) => namingFor(d, d.ideaId, d.versionNo);
   const selRowId = sel && (showTrash ? sel.id : sel.ideaId);
   const ideaCount = new Set(entries.filter((e) => !e.deleted).map((e) => e.ideaId)).size;
   const trashCount = entries.filter((e) => e.deleted).length;
 
   // ── Version labels ──
   const parentNoOf = (e) => entries.find((x) => x.id === e.parentId)?.versionNo || e.parentNo;
-  const stepLabel = (e) => STEPS[e.method] ? `${STEPS[e.method]} ${parentNoOf(e) ? `v${parentNoOf(e)}` : "a deleted version"}` : "First version";
-  const startLabel = (e) => STEPS[e.method] ? `${parentNoOf(e) ? `v${parentNoOf(e)}` : "A deleted version"}${e.sourceImage ? `, image ${e.sourceImage}` : ""}` : "";
+  const parentLabel = (e) => {
+    const no = parentNoOf(e), concept = e.method === "concept" && (entries.find((x) => x.id === e.parentId)?.conceptNo || e.parentConcept);
+    return no ? `${concept ? `${cc(concept)} ` : ""}v${no}` : "a deleted version";
+  };
+  const stepLabel = (e) => STEPS[e.method] ? `${STEPS[e.method]} ${parentLabel(e)}` : "First version";
+  const startLabel = (e) => STEPS[e.method] ? `${parentLabel(e)}${e.sourceImage ? `, image ${e.sourceImage}` : ""}` : "";
 
   // ── Stats ──
   const stats = useMemo(() => {
@@ -1263,9 +1369,9 @@ function PromptCatalog() {
       if (iterDraft) { if (e.key === "Escape") leaveIteration(); return; }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        const idx = rows.findIndex((x) => x.id === selRowId);
-        const next = e.key === "ArrowDown" ? Math.min(idx + 1, rows.length - 1) : Math.max(idx - 1, 0);
-        if (rows[next]) openVersion(rows[next].open);
+        const idx = visibleRows.findIndex((x) => x.id === selRowId);
+        const next = e.key === "ArrowDown" ? Math.min(idx + 1, visibleRows.length - 1) : Math.max(idx - 1, 0);
+        if (visibleRows[next]) openVersion(visibleRows[next].open);
       }
       if (e.key === "e" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); if (sel && !editing) startEdit(); }
       if (e.key === "Escape" && diffIds && !zoomImg) setDiffIds(null);
@@ -1479,7 +1585,7 @@ function PromptCatalog() {
             <div style={{ padding: 24, textAlign: "center", color: "var(--dimmer)", fontSize: 13 }}>{entries.filter((e) => !e.deleted).length === 0 ? "No entries yet." : showTrash ? "Trash is empty." : "No matches."}</div>
           ) : viewMode === "grid" ? (
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(100px, 1fr))", gap: 4, padding: 8 }}>
-              {rows.map((row) => (
+              {orderedRows.map((row) => (
                 <div key={row.id} onClick={() => openVersion(row.open)} style={{ cursor: "pointer", borderRadius: 4, border: selRowId === row.id ? "2px solid var(--accent)" : "2px solid transparent", overflow: "hidden", position: "relative" }}>
                   {row.pinned && <span style={{ position: "absolute", top: 2, left: 2, fontSize: 10 }}>📌</span>}
                   {row.versions.length > 1 && <span style={{ position: "absolute", top: 4, right: 4, fontSize: 10, background: "rgba(0,0,0,0.7)", color: "#fff", borderRadius: 3, padding: "1px 5px" }}>v{row.latest.versionNo}</span>}
@@ -1488,7 +1594,7 @@ function PromptCatalog() {
                   ) : (
                     <div style={{ width: "100%", aspectRatio: "1", background: "var(--input-bg)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--dimmer)", fontSize: 10 }}>—</div>
                   )}
-                  <div style={{ padding: "3px 4px", fontSize: 9, color: "var(--dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{row.title}</div>
+                  <div style={{ padding: "3px 4px", fontSize: 9, color: "var(--dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{!showTrash && row.conceptNo ? `${cc(row.conceptNo)} ` : ""}{row.title}</div>
                 </div>
               ))}
             </div>
@@ -1500,7 +1606,14 @@ function PromptCatalog() {
                   <span style={{ fontSize: 11, color: "var(--dim)" }}>Select all ({rows.length})</span>
                 </div>
               )}
-              {rows.map((row) => { const entry = row.latest; return (
+              {groups.map((g) => (
+                <React.Fragment key={g.key}>
+                {g.rows.length > 1 && (
+                  <button aria-expanded={!isFolded(g)} onClick={() => toggleFold(g.base)} style={{ display: "flex", gap: 6, width: "100%", alignItems: "center", padding: "7px 14px", background: "var(--bg2)", border: "none", borderBottom: "1px solid var(--border)", color: "var(--muted)", fontSize: 11, fontFamily: "inherit", textAlign: "left", cursor: "pointer" }}>
+                    <span aria-hidden="true" style={{ width: 10 }}>{isFolded(g) ? "▸" : "▾"}</span><span style={{ color: "var(--text)", fontWeight: 600, overflowWrap: "anywhere" }}>{g.base}</span><span style={{ whiteSpace: "nowrap" }}>{g.rows.length} concepts</span>
+                  </button>
+                )}
+                {!isFolded(g) && g.rows.map((row) => { const entry = row.latest; return (
                 <div key={row.id} draggable={sortField === "sortOrder" && !showTrash} onDragStart={() => setDragId(row.id)} onDragOver={(e) => onDragOver(e, row.id)} onDragLeave={onDragLeave} onDrop={(e) => onDrop(e, row.id)} style={{ display: "flex", gap: 8, padding: "8px 14px", cursor: "pointer", background: selRowId === row.id ? "var(--input-bg)" : "transparent", borderBottom: "1px solid var(--border)", alignItems: "center" }}>
                   {!showTrash && <input type="checkbox" checked={bulkIds.has(row.id)} onChange={() => toggleBulk(row.id)} onClick={(e) => e.stopPropagation()} style={{ accentColor: "var(--accent)", cursor: "pointer", flexShrink: 0 }} />}
                   <div onClick={() => openVersion(row.open)} style={{ display: "flex", gap: 8, flex: 1, alignItems: "center", minWidth: 0 }}>
@@ -1512,6 +1625,7 @@ function PromptCatalog() {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{row.pinned ? "📌 " : ""}{row.title}</div>
                       <div style={{ fontSize: 10, color: "var(--dim)", marginTop: 1 }}>
+                        {!showTrash && row.conceptNo && <span style={{ color: "var(--muted)" }}>{cc(row.conceptNo)} · </span>}
                         {entry.model && <span style={{ color: "var(--muted)" }}>{entry.model}</span>}
                         {entry.model && " · "}{fmtDate(entry.createdAt)}
                         {row.versions.length > 1 && ` · ${row.versions.length} versions`}
@@ -1529,7 +1643,9 @@ function PromptCatalog() {
                     </div>
                   )}
                 </div>
-              ); })}
+                ); })}
+                </React.Fragment>
+              ))}
             </>
           )}
         </div>
@@ -1581,7 +1697,7 @@ function PromptCatalog() {
           const b = entries.find((e) => e.id === diffIds[1]);
           if (!a || !b) return null;
           const sameIdea = a.ideaId === b.ideaId;
-          const name = (e) => sameIdea ? `v${e.versionNo}` : `${e.ideaTitle} v${e.versionNo}`;
+          const name = (e) => sameIdea ? `v${e.versionNo}` : fullName(e);
           // When one was made by editing the other, start on the image that was edited.
           const startImage = (e, other) => other.parentId === e.id && other.sourceImage ? other.sourceImage - 1 : 0;
           const pane = (e, other, side) => <ComparePane key={`${side}-${e.id}`} entry={e} versions={liveVersionsOf(e.ideaId)} startImage={startImage(e, other)} showIdea={!sameIdea} stepLabel={stepLabel} onPick={(id) => setDiffIds(side === 0 ? [id, b.id] : [a.id, id])} onZoom={setZoomImg} />;
@@ -1603,7 +1719,7 @@ function PromptCatalog() {
         })() : iterDraft ? (() => {
           const parent = entries.find((e) => e.id === iterDraft.parentId);
           const number = topVersion(versionsOf(parent?.ideaId)) + 1;
-          return parent && <IterationForm draft={iterDraft} setDraft={setIterDraft} parent={parent} number={number} naming={namingFor(iterDraft, parent.ideaId, number)} onImages={imageSetter(setIterDraft, parent.ideaId, number)} inputStyle={inputStyle} tagColors={tagColors} onSave={saveIteration} onCancel={leaveIteration} />;
+          return parent && <IterationForm draft={iterDraft} setDraft={setIterDraft} parent={parent} number={number} naming={iterNaming(iterDraft)} conceptNo={iterNaming(iterDraft).conceptNo} original={originalImage(parent.ideaId)} onImages={imageSetter(setIterDraft, iterNaming)} inputStyle={inputStyle} tagColors={tagColors} onSave={saveIteration} onCancel={leaveIteration} />;
         })() : sel ? (
           <>
             {/* Header */}
@@ -1612,7 +1728,7 @@ function PromptCatalog() {
                 {editing ? (
                   <input value={editForm.title} title="Title of the idea, shared by all its versions" onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "4px 8px", color: "var(--text2)", fontSize: 15, fontWeight: 600, outline: "none", width: 200 }} />
                 ) : (
-                  <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text2)" }}>{sel.pinned ? "📌 " : ""}{sel.ideaTitle} <span style={{ color: "var(--muted)", fontWeight: 400 }}>v{sel.versionNo}</span></span>
+                  <span style={{ fontSize: 15, fontWeight: 600, color: "var(--text2)" }}>{sel.pinned ? "📌 " : ""}{sel.ideaTitle} <span style={{ color: "var(--muted)", fontWeight: 400 }}>{sel.conceptNo ? `${cc(sel.conceptNo)} ` : ""}v{sel.versionNo}</span></span>
                 )}
                 {editing ? (
                   <input value={editForm.model} onChange={(e) => setEditForm((f) => ({ ...f, model: e.target.value }))} placeholder="Model" style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "4px 8px", color: "var(--accent)", fontSize: 12, outline: "none", width: 110 }} />
@@ -1663,23 +1779,29 @@ function PromptCatalog() {
             {!sel.deleted && !editing && (() => {
               const hasImage = (sel.outputImages || []).length > 0;
               const others = liveVersionsOf(sel.ideaId).filter((e) => e.id !== sel.id);
+              const branchedFrom = sel.method === "concept" && entries.find((e) => e.id === sel.parentId && !e.deleted);
+              if (branchedFrom) others.unshift(branchedFrom);
+              const canBranch = hasImage || !!originalImage(sel.ideaId);
+              const badNames = misnamed(sel.ideaId);
               const card = { flex: "1 1 180px", textAlign: "left", background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 6, padding: "8px 12px", color: "var(--text)", fontSize: 13, fontFamily: "inherit" };
               const hint = { fontSize: 11, color: "var(--muted)", marginTop: 2 };
               return (
                 <div style={{ padding: "10px 24px 12px", borderBottom: "1px solid var(--border)" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-                    <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)" }}>New iteration from v{sel.versionNo}</span>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)" }}>Next step from v{sel.versionNo}</span>
                     {others.length > 0 && (
-                      <select aria-label="Compare with another version" value="" onChange={(e) => { const other = others.find((x) => x.id === e.target.value); setDiffIds(other.versionNo < sel.versionNo ? [other.id, sel.id] : [sel.id, other.id]); }} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", fontSize: 11, padding: "3px 6px" }}>
+                      <select aria-label="Compare with another version" value="" onChange={(e) => { const other = others.find((x) => x.id === e.target.value); setDiffIds(other.ideaId !== sel.ideaId || other.versionNo < sel.versionNo ? [other.id, sel.id] : [sel.id, other.id]); }} style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", fontSize: 11, padding: "3px 6px" }}>
                         <option value="" disabled>Compare with…</option>
-                        {others.map((e) => <option key={e.id} value={e.id}>v{e.versionNo}{e.id === sel.parentId ? " (started from)" : ""}</option>)}
+                        {others.map((e) => <option key={e.id} value={e.id}>{e.ideaId !== sel.ideaId && e.conceptNo ? `${cc(e.conceptNo)} ` : ""}v{e.versionNo}{e.id === sel.parentId ? " (started from)" : ""}</option>)}
                       </select>
                     )}
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     <button onClick={() => startIteration("rewrite")} style={{ ...card, cursor: "pointer" }}>Rewrite the prompt<div style={hint}>Opens with this prompt filled in</div></button>
                     <button onClick={() => startIteration("edit")} disabled={!hasImage} style={{ ...card, cursor: hasImage ? "pointer" : "default", color: hasImage ? "var(--text)" : "var(--muted)" }}>Edit this image<div style={hint}>{hasImage ? "Attaches the image, asks for the instruction" : `v${sel.versionNo} has no image yet. Add one with Edit.`}</div></button>
+                    <button onClick={() => startIteration("concept")} disabled={!canBranch} style={{ ...card, cursor: canBranch ? "pointer" : "default", color: canBranch ? "var(--text)" : "var(--muted)" }}>New concept<div style={hint}>{canBranch ? `A different look, from the original${hasImage ? " or this image" : ""}` : "Add the original or an image first"}</div></button>
                   </div>
+                  {badNames > 0 && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 8 }}>{badNames} image{badNames === 1 ? " doesn't" : "s don't"} have the suggested name. <button onClick={() => { if (confirm(`Rename ${badNames} image${badNames === 1 ? "" : "s"} in the catalog, in all versions of "${sel.ideaTitle}"? Files on your computer are not renamed.`)) renameIdea(sel.ideaId); }} style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", fontSize: 11, cursor: "pointer", textDecoration: "underline" }}>Use suggested names in all versions</button></div>}
                 </div>
               );
             })()}
@@ -1712,7 +1834,7 @@ function PromptCatalog() {
               {tab === "output" && (
                 <div style={{ padding: 24, background: "var(--bg2)", minHeight: "100%" }}>
                   {editing ? (
-                    <MultiImageUpload naming={namingFor(editForm, sel.ideaId, sel.versionNo)} images={editForm.outputImages || []} onChange={imageSetter(setEditForm, sel.ideaId, sel.versionNo)("outputImages")} />
+                    <MultiImageUpload naming={editNaming(editForm)} images={editForm.outputImages || []} onChange={imageSetter(setEditForm, editNaming)("outputImages")} />
                   ) : (sel.outputImages || []).length > 0 ? (
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16 }}>
                       {sel.outputImages.map((img, idx) => (
@@ -1730,7 +1852,7 @@ function PromptCatalog() {
               {tab === "ref" && (
                 <div style={{ padding: 24, background: "var(--bg2)", minHeight: "100%" }}>
                   {editing ? (
-                    <MultiImageUpload label="Reference images" images={editForm.refImages || []} onChange={imageSetter(setEditForm, sel.ideaId, sel.versionNo)("refImages")} />
+                    <MultiImageUpload label="Reference images" images={editForm.refImages || []} onChange={imageSetter(setEditForm, editNaming)("refImages")} />
                   ) : (sel.refImages || []).length > 0 ? (
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16 }}>
                       {sel.refImages.map((img, idx) => (
@@ -1825,10 +1947,10 @@ function PromptCatalog() {
                 </div>
                 <div style={{ display: "flex", gap: 20, flexWrap: "wrap" }}>
                   <div style={{ flex: "1 1 220px" }}>
-                    <MultiImageUpload naming={namingFor(form, null, 1)} images={form.outputImages || []} onChange={imageSetter(setForm, null, 1)("outputImages")} />
+                    <MultiImageUpload naming={formNaming(form)} images={form.outputImages || []} onChange={imageSetter(setForm, formNaming)("outputImages")} />
                   </div>
                   <div style={{ flex: "1 1 220px" }}>
-                    <MultiImageUpload label="Reference images (optional)" images={form.refImages || []} onChange={imageSetter(setForm, null, 1)("refImages")} />
+                    <MultiImageUpload label="Reference images (optional)" images={form.refImages || []} onChange={imageSetter(setForm, formNaming)("refImages")} />
                   </div>
                 </div>
                 <div>
