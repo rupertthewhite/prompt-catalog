@@ -785,7 +785,7 @@ function PromptCatalog() {
   const listRef = useRef(null);
 
   // Load
-  const [storageInfo, setStorageInfo] = useState(null);
+  const [storedImages, setStoredImages] = useState([]); // ids of every image in the browser's storage
   useEffect(() => {
     (async () => {
       let [e, tc, tp, th, fl, sl] = await Promise.all([sGet(STORE.entries), sGet(STORE.tagColors), sGet(STORE.templates), sGet(STORE.theme), sGet(STORE.folders), sGet(STORE.syncLog)]);
@@ -827,17 +827,12 @@ function PromptCatalog() {
       if (fl) setFolders(fl);
       if (sl) setSyncLog(sl);
       setFolded((await sGet(STORE.folded)) || []);
-      // Storage usage estimate
-      try {
-        const keys = { keys: await idbListKeys("pc-") };
-        if (keys.keys) {
-          const imgKeys = keys.keys.filter((k) => k.startsWith("pc-img:"));
-          setStorageInfo({ images: imgKeys.length, entryCount: (e || []).filter((x) => !x.deleted).length });
-        }
-      } catch {}
       setLoading(false);
     })();
   }, []);
+
+  const refreshStoredImages = useCallback(async () => { try { setStoredImages(await idbListKeys("pc-img:")); } catch {} }, []);
+  useEffect(() => { if (!loading) refreshStoredImages(); }, [entries, loading, refreshStoredImages]);
 
   const persist = useCallback(async (d) => { await sSet(STORE.entries, d); }, []);
   const persistColors = useCallback(async (d) => { setTagColors(d); await sSet(STORE.tagColors, d); }, []);
@@ -937,6 +932,9 @@ function PromptCatalog() {
     if (ids.has(selId)) setSelId(upd.find((e) => !e.deleted)?.id || null);
     setEditing(false); setEditForm(null);
     await persist(upd);
+    const unsaved = new Set([form, iterDraft].flatMap(imageIdsOf));
+    await releaseImages(entries.filter((e) => ids.has(e.id)).flatMap(imageIdsOf).filter((id) => !unsaved.has(id)));
+    await refreshStoredImages();
   };
 
   const restoreEntry = async (id) => {
@@ -970,6 +968,7 @@ function PromptCatalog() {
     });
     setEditing(false); setEditForm(null); await commit(upd);
     await releaseImages(imageIdsOf(old));
+    await refreshStoredImages();
   };
 
   // A picture kept as a reference in another version takes the new name too.
@@ -1348,6 +1347,16 @@ function PromptCatalog() {
   });
   const formNaming = (d) => namingFor(d, null, 1);
   const editNaming = (d) => namingFor(d, d.ideaId, d.versionNo);
+  const unusedImages = useMemo(() => {
+    const used = new Set([...entries, form, editForm, iterDraft].flatMap(imageIdsOf));
+    return storedImages.filter((id) => !used.has(id));
+  }, [storedImages, entries, form, editForm, iterDraft]);
+  const eraseUnusedImages = async () => {
+    const n = unusedImages.length;
+    if (!confirm(`Permanently erase ${n} stored image${n === 1 ? "" : "s"} that no entry uses? This can't be undone. If you are adding an entry in another PCv2 tab, save it first.`)) return;
+    await releaseImages(unusedImages);
+    await refreshStoredImages();
+  };
   const selRowId = sel && (showTrash ? sel.id : sel.ideaId);
   const ideaCount = new Set(entries.filter((e) => !e.deleted).map((e) => e.ideaId)).size;
   const trashCount = entries.filter((e) => e.deleted).length;
@@ -1654,7 +1663,8 @@ function PromptCatalog() {
         {/* Footer */}
         <div style={{ padding: "6px 14px", borderTop: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-            <span style={{ fontSize: 10, color: "var(--dimmer)" }}>{rows.length} shown · {ideaCount} ideas · {stats.total} versions{storageInfo ? ` · ${storageInfo.images} imgs` : ""}</span>
+            <span style={{ fontSize: 10, color: "var(--dimmer)" }}>{rows.length} shown · {ideaCount} ideas · {stats.total} versions · {storedImages.length - unusedImages.length} imgs</span>
+            {unusedImages.length > 0 && <button onClick={eraseUnusedImages} style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", fontSize: 10, textAlign: "left", cursor: "pointer", textDecoration: "underline" }}>Erase {unusedImages.length} unused image{unusedImages.length === 1 ? "" : "s"}</button>}
             {syncLog && (syncLog.lastExport || syncLog.lastImport) && (
               <span style={{ fontSize: 9, color: "var(--dimmer)" }}>
                 {syncLog.lastExport && `↑ ${syncLog.lastExport.device} ${fmtDate(syncLog.lastExport.time)}`}
