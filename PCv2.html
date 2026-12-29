@@ -1030,22 +1030,27 @@ function PromptCatalog() {
   };
 
   // ── Import/Export ──
+  // Full images go inline. Settings are the last item and have no id, so PCv1 and older copies of PCv2 skip them on import.
+  const buildBackup = async () => {
+    const inline = async (img) => img.imageId ? { data: (await loadImage(img.imageId)) || img.thumb, filename: img.filename } : img;
+    const bundled = [];
+    for (const e of entries) bundled.push({ ...e, outputImages: await Promise.all((e.outputImages || []).map(inline)), refImages: await Promise.all((e.refImages || []).map(inline)) });
+    return JSON.stringify([...bundled, { settings: { folders, tagColors, templates } }], null, 2);
+  };
+  // Adds what is missing here; folders, colors and templates already on this device stay as they are.
+  const importSettings = async (settings) => {
+    const added = [];
+    const newFolders = (settings.folders || []).filter((f) => f.name && !folders.some((x) => x.name === f.name));
+    const newColors = Object.entries(settings.tagColors || {}).filter(([tag]) => !tagColors[tag]);
+    const newTemplates = (settings.templates || []).filter((x) => x.name && !templates.some((y) => y.id === x.id || (y.name === x.name && y.template === x.template)));
+    if (newFolders.length) { await persistFolders([...folders, ...newFolders]); added.push(`${newFolders.length} folder${newFolders.length === 1 ? "" : "s"}`); }
+    if (newColors.length) { await persistColors({ ...tagColors, ...Object.fromEntries(newColors) }); added.push(`${newColors.length} tag color${newColors.length === 1 ? "" : "s"}`); }
+    if (newTemplates.length) { await persistTemplates([...templates, ...newTemplates]); added.push(`${newTemplates.length} template${newTemplates.length === 1 ? "" : "s"}`); }
+    return added;
+  };
   const exportJSON = async () => {
     if (entries.length === 0) return;
-    // Bundle full images inline for export portability
-    const bundled = [];
-    for (const e of entries) {
-      const copy = { ...e };
-      if (copy.outputImages) {
-        copy.outputImages = await Promise.all(copy.outputImages.map(async (img) => {
-          if (img.imageId) { const data = await loadImage(img.imageId); return { data: data || img.thumb, filename: img.filename }; }
-          return img;
-        }));
-      }
-      copy.refImages = await Promise.all((copy.refImages || []).map(async (img) => { if (img.imageId) { const data = await loadImage(img.imageId); return { data: data || img.thumb, filename: img.filename }; } return img; }));
-      bundled.push(copy);
-    }
-    const blob = new Blob([JSON.stringify(bundled, null, 2)], { type: "application/json" }); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.json`; document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    const blob = new Blob([await buildBackup()], { type: "application/json" }); const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.json`; document.body.appendChild(a); a.click(); document.body.removeChild(a);
   };
   const exportMD = () => {
     const live = entries.filter((e) => !e.deleted);
@@ -1071,6 +1076,8 @@ function PromptCatalog() {
         const imported = JSON.parse(reader.result);
         if (!Array.isArray(imported)) { setImportStatus("Invalid format — expected an array"); setTimeout(() => setImportStatus(null), 4000); return; }
         
+        const settings = imported.find((x) => x?.settings && !x.id)?.settings;
+        const addedSettings = settings ? await importSettings(settings) : [];
         const existingMap = new Map(entries.map((x) => [x.id, x]));
         const newItems = [];
         const updatedItems = [];
@@ -1088,7 +1095,7 @@ function PromptCatalog() {
         }
         
         if (newItems.length === 0 && updatedItems.length === 0) {
-          setImportStatus(`No changes — ${imported.length} entries already up to date`);
+          setImportStatus(addedSettings.length ? `Imported: ${addedSettings.join(", ")} ✓` : `No changes — ${imported.filter((x) => x.id).length} entries already up to date`);
           setTimeout(() => setImportStatus(null), 4000);
           return;
         }
@@ -1162,7 +1169,7 @@ function PromptCatalog() {
         
         setEntries(upd); setSelId(upd.find((x) => !x.deleted)?.id || null); await persist(upd);
         await logSync("lastImport");
-        const parts = [];
+        const parts = [...addedSettings];
         if (migratedNew.length) parts.push(`${migratedNew.length} new`);
         if (migratedUpdated.length) parts.push(`${migratedUpdated.length} updated`);
         setImportStatus(`Imported: ${parts.join(", ")} ✓`);
@@ -1402,27 +1409,14 @@ function PromptCatalog() {
     if (entries.length === 0) return;
     setSharing(true);
     try {
-      // Bundle full images
-      const bundled = [];
-      for (const e of entries) {
-        const copy = { ...e };
-        if (copy.outputImages) {
-          copy.outputImages = await Promise.all(copy.outputImages.map(async (img) => {
-            if (img.imageId) { const data = await loadImage(img.imageId); return { data: data || img.thumb, filename: img.filename }; }
-            return img;
-          }));
-        }
-        copy.refImages = await Promise.all((copy.refImages || []).map(async (img) => { if (img.imageId) { const data = await loadImage(img.imageId); return { data: data || img.thumb, filename: img.filename }; } return img; }));
-        bundled.push(copy);
-      }
-      const json = JSON.stringify(bundled, null, 2);
+      const json = await buildBackup();
       const blob = new Blob([json], { type: "application/json" });
       const filename = `PCv2-${(() => { const d = new Date(); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; })()}.json`;
       const file = new File([blob], filename, { type: "application/json" });
 
       // Try native share on mobile
       if (/iPhone|iPad|Android/i.test(navigator.userAgent) && navigator.share && navigator.canShare?.({ files: [file] })) {
-        try { await navigator.share({ files: [file], title: "PCv2" }); } catch (err) { if (err.name !== "AbortError") throw err; }
+        try { await navigator.share({ files: [file] }); } catch (err) { if (err.name !== "AbortError") throw err; }
       } else {
         // Desktop: just download
         const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename;
