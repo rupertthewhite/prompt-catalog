@@ -146,7 +146,7 @@ function wordDiff(a, b) {
 }
 
 function newEntry(overrides = {}) {
-  return { id: uid(), title: "", prompt: "", tags: [], model: "", outputImages: [], refImages: [], imageDate: "", notes: "", pinned: false, parentId: null, parentNo: null, ideaId: null, ideaTitle: null, versionNo: null, conceptNo: null, method: null, sourceImage: null, changeNote: "", deleted: false, sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now(), folder: "", highlights: [], ...overrides };
+  return { id: uid(), title: "", prompt: "", tags: [], model: "", outputImages: [], refImages: [], imageDate: "", notes: "", pinned: false, parentId: null, parentNo: null, ideaId: null, ideaTitle: null, versionNo: null, conceptNo: null, method: null, sourceImage: null, changeNote: "", promptHistory: [], deleted: false, sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now(), folder: "", highlights: [], ...overrides };
 }
 // outputImages entries: { imageId, thumb, filename }
 
@@ -155,6 +155,14 @@ function newEntry(overrides = {}) {
 // Ideas made from the same original are its concepts, numbered c01, c02 and so on.
 const METHODS = { new: "New prompt", rewrite: "Rewritten prompt", edit: "Edited image", copy: "Copy of an earlier version", concept: "New concept from an image" };
 const STEPS = { rewrite: "Rewrite of", edit: "Edit of", copy: "Copy of", concept: "From" };
+
+// Keeps wordings that next no longer shows. promptHistory is newest first: { prompt, highlights, at }, at being when it was replaced.
+function keepWordings(old, next) {
+  const all = [...(next.promptHistory || []), ...(old.promptHistory || []), ...(old.prompt === next.prompt ? [] : [{ prompt: old.prompt, highlights: old.highlights || [], at: Date.now() }])];
+  const seen = new Set([next.prompt]);
+  const promptHistory = all.sort((a, b) => b.at - a.at).filter((w) => { if (seen.has(w.prompt)) return false; seen.add(w.prompt); return true; });
+  return { ...next, promptHistory };
+}
 
 const topVersion = (versions) => Math.max(0, ...versions.map((e) => Math.max(e.versionNo || 0, e.ideaTop || 0)));
 
@@ -459,6 +467,20 @@ function PromptBox({ steps, name, value, onChange, minHeight, ...field }) {
   };
   const undo = () => step("past", "future"), redo = () => step("future", "past");
   const clear = () => { remember(h.seen); h.seen = ""; h.type = null; onChange(""); ref.current?.focus(); };
+  const [message, setMessage] = useState("");
+  const visited = useRef(false); // until the field has been used, pasted text goes at the end
+  const paste = async () => {
+    const field = ref.current, atCursor = visited.current || document.activeElement === field;
+    const from = atCursor ? field.selectionStart : h.seen.length, to = atCursor ? field.selectionEnd : from;
+    const say = (text) => { setMessage(text); setTimeout(() => setMessage(""), 5000); };
+    let text;
+    try { text = await navigator.clipboard.readText(); } catch { say("Paste wasn't allowed. Press and hold in the box to paste."); return; }
+    if (!text) { say("There is no text to paste."); return; }
+    const before = h.seen;
+    remember(before);
+    h.seen = before.slice(0, from) + text + before.slice(to); h.type = null; h.caret = from + text.length;
+    onChange(h.seen);
+  };
   const keys = (e) => {
     if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
     const key = e.key.toLowerCase();
@@ -472,12 +494,14 @@ function PromptBox({ steps, name, value, onChange, minHeight, ...field }) {
   );
   return (
     <div style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4 }}>
-      <div style={{ display: "flex", justifyContent: "flex-end", borderBottom: "1px solid var(--border2)" }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", borderBottom: "1px solid var(--border2)" }}>
+        <span aria-live="polite" style={{ flex: 1, padding: "4px 10px", fontSize: 11, color: "var(--muted)" }}>{message}</span>
+        {button("Paste", paste, true, "M9 4H6a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-3M9 2h6v4H9zM12 10v7M9 14l3 3 3-3")}
         {button("Undo", undo, h.past.length > 0, "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3")}
         {button("Redo", redo, h.future.length > 0, "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3")}
         {button("Clear prompt", clear, value.length > 0, "M6 6l12 12M18 6L6 18")}
       </div>
-      <textarea ref={ref} {...field} value={value} onChange={type} onKeyDown={keys} style={{ display: "block", width: "100%", minHeight, background: "transparent", border: "none", padding: 10, color: "var(--text)", fontFamily: "var(--mono)", fontSize: 12.5, lineHeight: 1.6, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
+      <textarea ref={ref} {...field} value={value} onFocus={() => { visited.current = true; }} onChange={type} onKeyDown={keys} style={{ display: "block", width: "100%", minHeight, background: "transparent", border: "none", padding: 10, color: "var(--text)", fontFamily: "var(--mono)", fontSize: 12.5, lineHeight: 1.6, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
     </div>
   );
 }
@@ -550,6 +574,38 @@ function PromptChanges({ a, b, names }) {
       <div style={hint}><del style={{ ...mark.del, padding: "1px 4px" }}>only in {names[0]}</del> <ins style={{ ...mark.add, padding: "1px 4px" }}>only in {names[1]}</ins></div>
       <pre style={text}>{diff.map((d, i) => d.type === "add" ? <ins key={i} style={mark.add}>{d.text}</ins> : d.type === "del" ? <del key={i} style={mark.del}>{d.text}</del> : <span key={i}>{d.text}</span>)}</pre>
     </>
+  );
+}
+
+function EarlierWordings({ entry, onRestore, onCopy }) {
+  const [open, setOpen] = useState(null); // the wording being compared with the current prompt
+  const list = entry.promptHistory || [];
+  if (!list.length) return null;
+  const action = { background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--text)", padding: "5px 12px", fontSize: 12, cursor: "pointer" };
+  return (
+    <div style={{ marginTop: 24, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text2)", marginBottom: 4 }}>Earlier wordings ({list.length})</div>
+      {list.map((w) => {
+        const isOpen = open === w.prompt;
+        return (
+          <div key={w.prompt} style={{ borderBottom: "1px solid var(--border)", padding: "8px 0" }}>
+            <button aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : w.prompt)} style={{ display: "block", width: "100%", textAlign: "left", background: "none", border: "none", padding: "4px 0", color: "var(--text)", cursor: "pointer", fontFamily: "inherit" }}>
+              <span style={{ fontSize: 11, color: "var(--muted)" }}><span aria-hidden="true">{isOpen ? "▾" : "▸"}</span> Replaced {new Date(w.at).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}</span>
+              {!isOpen && <span style={{ display: "block", marginTop: 3, fontFamily: "var(--mono)", fontSize: 12, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{w.prompt}</span>}
+            </button>
+            {isOpen && (
+              <div style={{ paddingTop: 6 }}>
+                <PromptChanges a={w.prompt} b={entry.prompt} names={["this wording", "the current prompt"]} />
+                <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                  {!entry.deleted && <button onClick={() => { setOpen(null); onRestore(w); }} style={action}>Restore this wording</button>}
+                  <button onClick={() => onCopy(w.prompt)} style={action}>Copy</button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1017,7 +1073,7 @@ function PromptCatalog() {
     const now = Date.now();
     const title = editForm.title.trim() || old.ideaTitle, folder = editForm.folder || "";
     const upd = withPictureNames(editForm.outputImages || [], now).map((e) => {
-      if (e.id === editForm.id) return { ...editForm, title: title === old.ideaTitle ? old.title : title, ideaTitle: title, folder, prompt: editForm.prompt.trim(), changeNote: (editForm.changeNote || "").trim(), model: editForm.model.trim(), imageDate: (editForm.imageDate || "").trim(), notes: (editForm.notes || "").trim(), modifiedAt: now };
+      if (e.id === editForm.id) return keepWordings(old, { ...editForm, title: title === old.ideaTitle ? old.title : title, ideaTitle: title, folder, prompt: editForm.prompt.trim(), changeNote: (editForm.changeNote || "").trim(), model: editForm.model.trim(), imageDate: (editForm.imageDate || "").trim(), notes: (editForm.notes || "").trim(), modifiedAt: now });
       if (e.ideaId === old.ideaId && (title !== old.ideaTitle || folder !== (old.folder || ""))) return { ...e, title: e.title === old.ideaTitle ? title : e.title, ideaTitle: title, folder, modifiedAt: now };
       return e;
     });
@@ -1025,6 +1081,8 @@ function PromptCatalog() {
     await releaseImages(imageIdsOf(old));
     await refreshStoredImages();
   };
+
+  const restoreWording = (id, wording) => commit(entries.map((e) => e.id === id ? keepWordings(e, { ...e, prompt: wording.prompt, highlights: wording.highlights || [], modifiedAt: Date.now() }) : e));
 
   // A picture kept as a reference in another version takes the new name too.
   const withPictureNames = (images, now) => {
@@ -1204,7 +1262,7 @@ function PromptCatalog() {
         let upd = entries.map((e) => {
           if (updatedIds.has(e.id)) {
             const rep = migratedUpdated.find((u) => u.id === e.id);
-            return {
+            return keepWordings(e, {
               ...rep,
               ideaId: rep.ideaId || e.ideaId, ideaTitle: rep.ideaTitle || e.ideaTitle, versionNo: rep.versionNo || e.versionNo, method: rep.method || e.method,
               outputImages: (rep.outputImages || []).map((rImg, i) => {
@@ -1215,7 +1273,7 @@ function PromptCatalog() {
                 const lImg = (e.refImages || [])[i];
                 return { ...rImg, imageId: rImg.imageId || lImg?.imageId, thumb: rImg.thumb || lImg?.thumb };
               }),
-            };
+            });
           }
           return e;
         });
@@ -1935,6 +1993,7 @@ function PromptCatalog() {
                   ) : (
                     <PromptView text={sel.prompt} highlights={sel.highlights || []} onUpdateHighlights={(hl) => updateHighlights(sel.id, hl)} />
                   )}
+                  {!editing && <EarlierWordings key={sel.id} entry={sel} onRestore={(w) => restoreWording(sel.id, w)} onCopy={copyPrompt} />}
                 </div>
               )}
               {tab === "notes" && (
