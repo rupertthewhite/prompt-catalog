@@ -422,6 +422,66 @@ function MultiImageUpload({ images, onChange, label, naming }) {
   );
 }
 
+// A prompt field with undo, redo and clear. steps[name] holds its history, so the history survives switching tabs.
+function PromptBox({ steps, name, value, onChange, minHeight, ...field }) {
+  const ref = useRef(null);
+  const h = steps[name] || (steps[name] = { past: [], future: [], seen: value, at: 0, type: null });
+  const remember = (text) => { h.past = [...h.past.slice(-199), text]; h.future = []; };
+  // Text set from outside, such as a loaded template, becomes a step too.
+  if (value !== h.seen) { remember(h.seen); h.seen = value; h.type = null; }
+
+  // After an undo or redo, the cursor goes to the place that changed.
+  React.useLayoutEffect(() => {
+    if (h.caret == null) return;
+    if (document.activeElement === ref.current) ref.current.setSelectionRange(h.caret, h.caret);
+    h.caret = null;
+  });
+
+  const type = (e) => {
+    const { inputType = "", data } = e.nativeEvent, now = Date.now();
+    const { value: text, selectionStart: cursor } = e.target;
+    const grown = text.length - h.seen.length;
+    // Part of the same step only when it carries on where the last change ended; a new word starts a new step.
+    const carriesOn = inputType === "insertText" ? grown === data?.length && cursor - grown === h.end && !/^\s$/.test(data)
+      : inputType.startsWith("deleteContent") && (cursor - grown === h.end || cursor === h.end);
+    if (!(carriesOn && inputType === h.type && now - h.at < 1000)) remember(h.seen);
+    h.seen = text; h.type = inputType; h.at = now; h.end = cursor;
+    onChange(e.target.value);
+  };
+  const step = (from, to) => {
+    if (!h[from].length) return;
+    const text = h[from].pop(), old = h.seen;
+    h[to].push(old); h.seen = text; h.type = null;
+    onChange(text);
+    let same = 0;
+    while (same < Math.min(text.length, old.length) && text[text.length - 1 - same] === old[old.length - 1 - same]) same++;
+    h.caret = text.length - same;
+  };
+  const undo = () => step("past", "future"), redo = () => step("future", "past");
+  const clear = () => { remember(h.seen); h.seen = ""; h.type = null; onChange(""); ref.current?.focus(); };
+  const keys = (e) => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+    else if (key === "y" && e.ctrlKey) { e.preventDefault(); redo(); }
+  };
+  const button = (label, onClick, enabled, path) => (
+    <button type="button" aria-label={label} title={label} disabled={!enabled} onMouseDown={(e) => e.preventDefault()} onClick={onClick} style={{ background: "none", border: "none", borderRadius: 4, width: 36, height: 32, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text)", opacity: enabled ? 1 : 0.3, cursor: enabled ? "pointer" : "default" }}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path} /></svg>
+    </button>
+  );
+  return (
+    <div style={{ background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4 }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", borderBottom: "1px solid var(--border2)" }}>
+        {button("Undo", undo, h.past.length > 0, "M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3")}
+        {button("Redo", redo, h.future.length > 0, "M15 14l5-5-5-5M20 9H10a6 6 0 0 0 0 12h3")}
+        {button("Clear prompt", clear, value.length > 0, "M6 6l12 12M18 6L6 18")}
+      </div>
+      <textarea ref={ref} {...field} value={value} onChange={type} onKeyDown={keys} style={{ display: "block", width: "100%", minHeight, background: "transparent", border: "none", padding: 10, color: "var(--text)", fontFamily: "var(--mono)", fontSize: 12.5, lineHeight: 1.6, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
+    </div>
+  );
+}
+
 function VersionStrip({ versions, selId, onPick, stepLabel }) {
   const current = useRef(null);
   useEffect(() => { current.current?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [selId, versions.length]);
@@ -493,7 +553,7 @@ function PromptChanges({ a, b, names }) {
   );
 }
 
-function IterationForm({ draft, setDraft, parent, original, number, conceptNo, inputStyle, tagColors, naming, onImages, onSave, onCancel }) {
+function IterationForm({ draft, setDraft, parent, original, number, conceptNo, inputStyle, tagColors, naming, promptSteps, onImages, onSave, onCancel }) {
   const set = (k) => (v) => setDraft((d) => ({ ...d, [k]: v }));
   const isEdit = draft.method === "edit";
   const ready = !!draft.prompt.trim();
@@ -535,7 +595,7 @@ function IterationForm({ draft, setDraft, parent, original, number, conceptNo, i
           )}
           <div>
             <label htmlFor="iter-prompt" style={label}>{isEdit ? "Instruction you gave the model" : "Prompt"}</label>
-            <textarea id="iter-prompt" autoFocus={!isConcept} value={draft.prompt} onChange={(e) => set("prompt")(e.target.value)} placeholder={isEdit ? "e.g. make the sky darker" : "Paste prompt text…"} rows={isEdit ? 4 : 10} style={{ ...inputStyle, fontFamily: "var(--mono)", fontSize: 12, resize: "vertical" }} />
+            <PromptBox steps={promptSteps} name="iteration" id="iter-prompt" autoFocus={!isConcept} value={draft.prompt} onChange={set("prompt")} placeholder={isEdit ? "e.g. make the sky darker" : "Paste prompt text…"} rows={isEdit ? 4 : 10} />
           </div>
           <div>
             <label htmlFor="iter-why" style={label}>{isConcept ? "What are you after? (optional)" : "What did you change, and why?"}</label>
@@ -783,6 +843,7 @@ function PromptCatalog() {
   const [activeFolder, setActiveFolder] = useState(null); // null = all, "" = unfiled, or folder id
   const [showFolderMgmt, setShowFolderMgmt] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const promptSteps = useRef({}); // undo history of each prompt field, by field name
   const importRef = useRef(null);
   const listRef = useRef(null);
 
@@ -858,6 +919,7 @@ function PromptCatalog() {
     const id = uid();
     const title = form.title.trim() || `Entry ${new Set(entries.filter((e) => !e.deleted).map((e) => e.ideaId)).size + 1}`;
     const entry = { ...form, id, title, ideaId: id, ideaTitle: title, versionNo: 1, method: "new", prompt: form.prompt.trim(), model: form.model.trim(), imageDate: (form.imageDate || "").trim(), notes: (form.notes || "").trim(), sortOrder: Date.now(), createdAt: Date.now(), modifiedAt: Date.now() };
+    delete promptSteps.current.new;
     setSelId(entry.id); setForm(newEntry()); setShowForm(false);
     setTabMap((m) => ({ ...m, [entry.id]: "output" }));
     await commit([entry, ...entries]);
@@ -867,6 +929,7 @@ function PromptCatalog() {
   const startIteration = (method) => {
     if (!sel || sel.deleted) return;
     const isRewrite = method === "rewrite";
+    delete promptSteps.current.iteration;
     const prompt = isRewrite ? sel.prompt : "";
     const sourceImage = isRewrite ? null : method === "concept" && originalImage(sel.ideaId) ? 0 : 1;
     setIterDraft({ method, title: "", startPrompt: prompt, prompt, parentId: sel.id, sourceImage, changeNote: "", outputImages: [], refImages: isRewrite ? [...(sel.refImages || [])] : [], model: sel.model || "", imageDate: "", notes: "", tags: [...sel.tags] });
@@ -946,17 +1009,7 @@ function PromptCatalog() {
 
   const emptyTrash = () => deleteForGood(new Set(entries.filter((e) => e.deleted).map((e) => e.id)));
 
-  const duplicateEntry = async (id) => {
-    const src = entries.find((e) => e.id === id);
-    if (!src) return;
-    const newId = uid(), title = src.ideaTitle + " (copy)", now = Date.now();
-    const dup = { ...src, outputImages: (src.outputImages || []).map(({ sourceName, ...img }) => img), id: newId, title, ideaId: newId, ideaTitle: title, versionNo: 1, ideaTop: undefined, conceptNo: null, method: "new", parentId: null, parentNo: null, sourceImage: null, changeNote: "", createdAt: now, modifiedAt: now, sortOrder: now, deleted: false };
-    setSelId(dup.id);
-    setTabMap((m) => ({ ...m, [dup.id]: "output" }));
-    await commit([dup, ...entries]);
-  };
-
-  const startEdit = () => { if (!sel || iterDraft) return; setEditForm({ ...sel, title: sel.ideaTitle }); setEditing(true); };
+  const startEdit = () => { if (!sel || iterDraft) return; delete promptSteps.current.edit; setEditForm({ ...sel, title: sel.ideaTitle }); setEditing(true); };
   const cancelEdit = () => { const ids = imageIdsOf(editForm); setEditing(false); setEditForm(null); releaseImages(ids); };
   const saveEdit = async () => {
     if (!editForm || !editForm.prompt.trim()) return;
@@ -1725,7 +1778,7 @@ function PromptCatalog() {
         })() : iterDraft ? (() => {
           const parent = entries.find((e) => e.id === iterDraft.parentId);
           const number = topVersion(versionsOf(parent?.ideaId)) + 1;
-          return parent && <IterationForm draft={iterDraft} setDraft={setIterDraft} parent={parent} number={number} naming={iterNaming(iterDraft)} conceptNo={iterNaming(iterDraft).conceptNo} original={originalImage(parent.ideaId)} onImages={imageSetter(setIterDraft, iterNaming)} inputStyle={inputStyle} tagColors={tagColors} onSave={saveIteration} onCancel={leaveIteration} />;
+          return parent && <IterationForm draft={iterDraft} setDraft={setIterDraft} parent={parent} number={number} naming={iterNaming(iterDraft)} conceptNo={iterNaming(iterDraft).conceptNo} original={originalImage(parent.ideaId)} onImages={imageSetter(setIterDraft, iterNaming)} inputStyle={inputStyle} tagColors={tagColors} promptSteps={promptSteps.current} onSave={saveIteration} onCancel={leaveIteration} />;
         })() : sel ? (
           <>
             {/* Header */}
@@ -1754,7 +1807,6 @@ function PromptCatalog() {
                 ) : (
                   <>
                     <button onClick={() => togglePin(sel.id)} title={sel.pinned ? "Unpin" : "Pin"} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>{sel.pinned ? "Unpin" : "Pin"}</button>
-                    <button onClick={() => duplicateEntry(sel.id)} title="Copy this version into a separate idea" style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>Dup</button>
                     <button onClick={() => { const name = prompt("Template name:"); if (name) saveTemplate(name, sel.prompt); }} title="Save as template" style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>Tmpl</button>
                     <button onClick={startEdit} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--muted)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Edit</button>
                     <button onClick={() => delEntry(sel.id)} title={`Move v${sel.versionNo} to the trash`} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--danger)", padding: "3px 10px", fontSize: 12, cursor: "pointer" }}>Delete</button>
@@ -1879,7 +1931,7 @@ function PromptCatalog() {
                     {!editing && <button onClick={() => copyPrompt(sel.prompt)} style={{ background: "none", border: "1px solid var(--border2)", borderRadius: 4, color: "var(--dim)", padding: "3px 10px", fontSize: 11, cursor: "pointer" }}>Copy</button>}
                   </div>
                   {editing ? (
-                    <textarea value={editForm.prompt} onChange={(e) => setEditForm((f) => ({ ...f, prompt: e.target.value }))} style={{ width: "100%", minHeight: 300, background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: 12, color: "var(--muted)", fontFamily: "var(--mono)", fontSize: 12.5, lineHeight: 1.7, outline: "none", resize: "vertical", boxSizing: "border-box" }} />
+                    <PromptBox steps={promptSteps.current} name="edit" aria-label="Prompt" value={editForm.prompt} onChange={(v) => setEditForm((f) => ({ ...f, prompt: v }))} minHeight={300} />
                   ) : (
                     <PromptView text={sel.prompt} highlights={sel.highlights || []} onUpdateHighlights={(hl) => updateHighlights(sel.id, hl)} />
                   )}
@@ -1945,7 +1997,7 @@ function PromptCatalog() {
                       ))}
                     </div>
                   )}
-                  <textarea value={form.prompt} onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))} placeholder="Paste prompt text…" rows={10} style={{ ...inputStyle, fontFamily: "var(--mono)", fontSize: 12, resize: "vertical" }} />
+                  <PromptBox steps={promptSteps.current} name="new" aria-label="Prompt" value={form.prompt} onChange={(v) => setForm((f) => ({ ...f, prompt: v }))} placeholder="Paste prompt text…" rows={10} />
                 </div>
                 <div>
                   <label style={{ fontSize: 12, color: "var(--muted)", display: "block", marginBottom: 4 }}>Notes (optional)</label>
