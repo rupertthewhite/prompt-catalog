@@ -10,7 +10,9 @@
 <title>PCv2</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  html, body, #root { height: 100%; overflow: hidden; }
+  /* On iPhones 100vh includes the area behind the browser's toolbar; 100dvh is only what is visible. */
+  html, body, #root, .screen { height: 100vh; height: 100dvh; overflow: hidden; }
+  .screen { padding-bottom: env(safe-area-inset-bottom); }
   body { font-family: system-ui, -apple-system, sans-serif; }
 </style>
 <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -1441,7 +1443,7 @@ function PromptCatalog() {
     setEntries(upd); await persist(upd);
   };
 
-  if (loading) return <div style={{ background: "#0f172a", color: "#94a3b8", height: "100vh", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "system-ui" }}>Loading…</div>;
+  if (loading) return <div style={{ background: "#0f172a", color: "#94a3b8", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "system-ui" }}>Loading…</div>;
 
   const t = themes[theme];
   const inputStyle = { background: "var(--input-bg)", border: "1px solid var(--border2)", borderRadius: 4, padding: "6px 10px", color: "var(--text)", fontSize: 13, outline: "none", width: "100%", boxSizing: "border-box" };
@@ -1449,7 +1451,7 @@ function PromptCatalog() {
   const setTab = (v) => setTabMap((m) => ({ ...m, [selId]: v }));
 
   return (
-    <div style={{ ...t, display: "flex", height: "100vh", background: "var(--bg)", color: "var(--text)", fontFamily: "system-ui, -apple-system, sans-serif", fontSize: 14 }}>
+    <div className="screen" style={{ ...t, display: "flex", background: "var(--bg)", color: "var(--text)", fontFamily: "system-ui, -apple-system, sans-serif", fontSize: 14 }}>
       {zoomImg && <ZoomModal src={zoomImg} onClose={() => setZoomImg(null)} />}
 
       {/* ── Sidebar ── */}
